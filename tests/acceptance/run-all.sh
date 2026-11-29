@@ -73,6 +73,15 @@ for tc in "${carriers[@]}"; do
     continue
   fi
 
+  # A deployment-input carrier needs real agent binaries that the image does
+  # not ship. It remains directly runnable with REAL_TOOLS/REAL_MULTICA_CLI;
+  # absence of that input is not a skip inside a provisioned rig.
+  if grep -q '^# runner: deployment-input' "$script" 2>/dev/null; then
+    printf '\n--- %s: delegated (deployment input)\n' "$tc"
+    delegated_names+=("$tc")
+    continue
+  fi
+
   printf '\n--- %s\n' "$tc"
   log=$(mktemp)
   # Each carrier runs in its own process group; a carrier that wedges must not

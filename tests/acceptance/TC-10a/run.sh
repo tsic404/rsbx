@@ -92,16 +92,20 @@ check_disconnect(){
   " &
   local sp=$!
 
-  # Wait for the session's own marker, then confirm bytes are already flowing.
-  local i
+  # Wait for the session's own marker, then for bytes to be flowing. The
+  # marker is written just before dd starts, so checking once immediately
+  # after it can observe zero bytes and report a false failure on a slow
+  # runner. The read is in flight only once both facts hold.
+  local i inflight_bytes=0
   for i in $(seq 1 200); do
-    acc_exists "$WORK/inflight" && break
+    if acc_exists "$WORK/inflight"; then
+      inflight_bytes=$(acc_exec "stat -c%s $WORK/read.out 2>/dev/null || echo 0")
+      [ "$inflight_bytes" -gt 0 ] 2>/dev/null && break
+    fi
     sleep 0.2
   done
   acc_exists "$WORK/inflight" \
     || { echo "    the session never reached its in-flight marker"; wait $sp 2>/dev/null; return 1; }
-  local inflight_bytes
-  inflight_bytes=$(acc_exec "stat -c%s $WORK/read.out 2>/dev/null || echo 0")
   [ "$inflight_bytes" -gt 0 ] 2>/dev/null \
     || { echo "    no bytes had been read when the marker appeared, so the read was not in flight"; return 1; }
   echo "    in-flight at kill: $inflight_bytes of $SEED_BYTES bytes"

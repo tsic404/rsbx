@@ -42,6 +42,25 @@ entry = "/bin/sh"
 # Configuration/state trees read and written on this machine. Programs running
 # on the daemon see only the daemon's native tree. These grants do not permit
 # executing new code created under a writable configuration directory.
+#
+# Entries may use globs. They are expanded twice: once when the client starts,
+# and again for every session, after the session's workspace is known and
+# before its mount exists. The second expansion is what makes a task directory
+# created later usable without restarting the client. A pattern that matches
+# nothing at session start is simply not local for that session.
+#
+# A task's codex home is the ordinary case: multica creates
+# <WorkspacesRoot>/<device>/<task>/codex-home next to workdir, and the agent
+# runs on this machine while workdir stays on the daemon. Declare only the
+# sibling directory, never the task root:
+#
+#   paths = ["/home/me/multica_workspaces/*/*/codex-home"]
+#
+# Each match becomes an exact absolute prefix for that session; matching is
+# still prefix-based, so workdir is not pulled in. Every expanded entry must
+# stay outside sandbox.mount and sandbox.cache: a session's control
+# directories cannot live inside content it serves. That overlap is refused
+# when the session is allocated, naming the two paths.
 paths = []
 
 # Explicit read-only local resource trees. Shared libraries required by the
