@@ -137,6 +137,8 @@ const (
 	MaxIO = 1 << 20
 )
 
+const smallFSFramePayload = 512
+
 type Frame struct {
 	Type    byte
 	Payload []byte
@@ -149,6 +151,16 @@ func WriteFrame(w io.Writer, typ byte, p []byte) error {
 	var h [5]byte
 	binary.BigEndian.PutUint32(h[:4], uint32(len(p)))
 	h[4] = typ
+	if len(p) <= smallFSFramePayload && (typ == TFxReq || typ == TFxResp) {
+		frame := make([]byte, len(h)+len(p))
+		copy(frame, h[:])
+		copy(frame[len(h):], p)
+		written, err := w.Write(frame)
+		if err == nil && written != len(frame) {
+			return io.ErrShortWrite
+		}
+		return err
+	}
 	if _, err := w.Write(h[:]); err != nil {
 		return err
 	}

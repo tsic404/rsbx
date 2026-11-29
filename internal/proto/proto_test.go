@@ -2,6 +2,8 @@ package proto
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"testing"
 )
 
@@ -27,6 +29,57 @@ func TestOversizeWriteFrameRejected(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Fatalf("bytes written before rejection: %d", buf.Len())
+	}
+}
+
+type frameRecorder struct {
+	bytes.Buffer
+	writes []int
+}
+
+func (recorder *frameRecorder) Write(data []byte) (int, error) {
+	recorder.writes = append(recorder.writes, len(data))
+	return recorder.Buffer.Write(data)
+}
+
+func TestWriteFrameCoalescesSmallFilesystemFramesOnly(t *testing.T) {
+	for _, tt := range []struct {
+		typ       byte
+		size      int
+		coalesced bool
+	}{
+		{TFxReq, smallFSFramePayload, true},
+		{TFxResp, smallFSFramePayload, true},
+		{TFxResp, smallFSFramePayload + 1, false},
+		{TExec, smallFSFramePayload, false},
+		{TInvalidate, smallFSFramePayload, false},
+	} {
+		var recorder frameRecorder
+		payload := bytes.Repeat([]byte{0xab}, tt.size)
+		if err := WriteFrame(&recorder, tt.typ, payload); err != nil {
+			t.Fatal(err)
+		}
+		if tt.coalesced {
+			if len(recorder.writes) != 1 || recorder.writes[0] != tt.size+5 {
+				t.Fatalf("type %#x size %d: write lengths %v, want one frame write", tt.typ, tt.size, recorder.writes)
+			}
+		} else if len(recorder.writes) != 2 || recorder.writes[0] != 5 || recorder.writes[1] != tt.size {
+			t.Fatalf("type %#x size %d: write lengths %v, want separate header and payload", tt.typ, tt.size, recorder.writes)
+		}
+		frame, err := ReadFrame(&recorder)
+		if err != nil || frame.Type != tt.typ || !bytes.Equal(frame.Payload, payload) || recorder.Len() != 0 {
+			t.Fatalf("type %#x size %d: frame changed or did not round-trip: %v", tt.typ, tt.size, err)
+		}
+	}
+}
+
+type shortFrameWriter struct{}
+
+func (shortFrameWriter) Write(data []byte) (int, error) { return len(data) - 1, nil }
+
+func TestWriteSmallFrameReportsShortWrite(t *testing.T) {
+	if err := WriteFrame(shortFrameWriter{}, TFxResp, []byte("reply")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("WriteFrame error = %v, want short write", err)
 	}
 }
 
