@@ -418,7 +418,11 @@ ACC_TLS_DAEMON=
 # certificate for localhost, and a client certificate from each CA.
 acc_tls_prepare(){
   command -v openssl >/dev/null 2>&1 || { ACC_TLS_WHY="openssl not present on the carrier host"; return 1; }
-  ACC_TLS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/acc-tls-XXXXXX") || {
+  # The directory is bind-mounted into a daemon container. On hosts where
+  # /tmp is a private tmpfs, a host path there appears empty inside Docker;
+  # prefer the user's home, which carries the material into the container.
+  local tls_base=${TMPDIR:-${HOME:-/tmp}}
+  ACC_TLS_DIR=$(mktemp -d "$tls_base/acc-tls-XXXXXX") || {
     ACC_TLS_WHY="cannot create a host temp directory"; return 1; }
   local dir=$ACC_TLS_DIR
   (

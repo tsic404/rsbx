@@ -101,6 +101,10 @@ type Plan struct {
 	// Workspace, when set, is the task workspace in the daemon's tree: this
 	// session starts there after initializing it from the seed.
 	Workspace *workspace.Spec
+	// sessionPathsReady records that the final local tree set was frozen for
+	// this session. Once set, no phase may re-expand it: the daemon workspace
+	// has been validated and may already have been initialized from the seed.
+	sessionPathsReady bool
 	// filesystem owns the only mount server for this session. It never pivots.
 	filesystem *filesystemWorker
 	root       *fusefs.Node
@@ -255,6 +259,15 @@ func shellAllowlisted(pol *policy.Policy) bool {
 // local; otherwise the session would start in local content that remote
 // commands cannot reach.
 func (p *Plan) SetWorkspace(path, seed string) error {
+	// Expand once more before the workspace is validated and before
+	// EnsureWorkspace writes anything through the daemon. The caller creates
+	// the task directory before starting the client, but a later session may
+	// see a tree that did not exist at startup; the same final rules must
+	// decide both the refusal and the mount.
+	if err := p.refreshSessionPaths(); err != nil {
+		return err
+	}
+	p.sessionPathsReady = true
 	spec := workspace.Spec{Path: path, Seed: seed, Local: p.Local}
 	if err := workspace.Validate(spec); err != nil {
 		return err

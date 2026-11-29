@@ -62,3 +62,51 @@ func TestWithReadOnlyKeepsPrecedence(t *testing.T) {
 		t.Error("read-only tree became writable")
 	}
 }
+
+func TestWithAddsRulesAndKeepsReadOnlyPrecedence(t *testing.T) {
+	first, err := New([]string{"/usr"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := New([]string{"/work", "/usr"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := first.With(second)
+	if !merged.IsLocal("/usr/bin") || merged.Writable("/usr/bin") {
+		t.Error("a writable duplicate turned a read-only tree writable")
+	}
+	if !merged.IsLocal("/work/file") || !merged.Writable("/work/file") {
+		t.Error("new rule missing after merge")
+	}
+	if len(merged.Roots()) != 2 {
+		t.Errorf("roots = %v, want two distinct prefixes", merged.Roots())
+	}
+
+	// The same rule arriving read-only must win even when the existing set
+	// already holds it writable: local.paths and read_only_paths may name the
+	// same prefix, and the narrower promise is the safe one.
+	writable, err := New([]string{"/work"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := New([]string{"/work"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged := writable.With(readOnly); merged.Writable("/work/file") {
+		t.Error("read-only duplicate did not win over writable")
+	}
+
+	snapshot := &Set{rules: []Rule{
+		{Prefix: "/state"},
+		{Prefix: "/state"},
+	}}
+	snapshotRO, err := New([]string{"/state"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged := snapshot.With(snapshotRO); merged.Writable("/state/file") {
+		t.Error("a duplicate writable snapshot entry survived a read-only merge")
+	}
+}

@@ -19,6 +19,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"rsbx/internal/config"
+	"rsbx/internal/paths"
+	"rsbx/internal/workspace"
 )
 
 const filesystemFlag = "-rsbx-filesystem-fd"
@@ -408,9 +410,51 @@ func runFilesystem(fd int) int {
 	return 0
 }
 
+// refreshSessionPaths expands the configured globs again for a session whose
+// workspace is not frozen yet. A task directory created after the client
+// started is the ordinary case: its codex home must be local for this session
+// even though it did not exist when the process started. The startup snapshot
+// stays authoritative for static entries; only newly matched trees are added,
+// and a read-only declaration wins when both lists name the same prefix.
+//
+// It may only run before SetWorkspace freezes the session rules. After that
+// point the same set must decide the workspace, the daemon's initialization
+// and the mount; re-expanding here could change ownership after the daemon
+// has already written the workspace.
+func (p *Plan) refreshSessionPaths() error {
+	writable, err := paths.New(p.Cfg.Local.Paths, false)
+	if err != nil {
+		return err
+	}
+	readOnly, err := paths.New(p.Cfg.Local.ReadOnlyPaths, true)
+	if err != nil {
+		return err
+	}
+	p.Local = p.Local.With(writable).With(readOnly)
+	if p.Workspace == nil {
+		return nil
+	}
+	spec := *p.Workspace
+	spec.Local = p.Local
+	if err := workspace.Validate(spec); err != nil {
+		return err
+	}
+	p.Workspace = &spec
+	return nil
+}
+
 func (p *Plan) allocateSession() error {
 	if p.sessionID != "" {
 		return errors.New("session resources already allocated")
+	}
+	if !p.sessionPathsReady {
+		if err := p.refreshSessionPaths(); err != nil {
+			return err
+		}
+		if p.Workspace != nil {
+			return errors.New("workspace paths must be frozen before allocation")
+		}
+		p.sessionPathsReady = true
 	}
 	if p.Cfg.Sandbox.Cache == "" || p.Cfg.Sandbox.Mount == "" {
 		return errors.New("sandbox mount/cache base directories must be configured")

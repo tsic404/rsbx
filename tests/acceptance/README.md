@@ -178,6 +178,7 @@ criterion, the missing part was added first.
 |---|---|---|---|
 | `TC-1/run.sh` | TC-1 | AC-1 | placement in a real two-machine rig (see the classification above) |
 | `TC-2/run.sh` | TC-2 | AC-2 | the daemon's executable and its shared library, read back through the view, are byte-for-byte the daemon's own, and the executable's run lands on the daemon |
+| `TC-3/run.sh` | TC-3 | AC-3 | a real installed agent starts; its local configuration write/read stays local and is invisible to the daemon (deployment input: `REAL_TOOLS` or `REAL_MULTICA_CLI`) |
 | `TC-6/run.sh` | TC-6 | AC-4 | read-only declared tree rejects writes and changes neither side, remote view cannot observe local content |
 | `TC-6a/run.sh` | TC-6a | AC-4a | writes to a snapshot program and its runtime dependency fail read-only, the program still runs its startup bytes |
 | `TC-7/run.sh` | TC-7 | AC-5 | unreachable daemon produces no session (the two unit-test cases are listed above) |
@@ -191,6 +192,7 @@ criterion, the missing part was added first.
 | `TC-17/run.sh` | TC-17 | AC-11 | ten checks on the reverse channel: placement, symlink spelling, exit status, four refusals with their reasons, and the session that survives them |
 | `TC-18/run.sh` | TC-18 | AC-12 | four mutual-TLS combinations: a trusted pair establishes a session and runs a command; an untrusted client certificate, a missing one and an untrusted server certificate are each rejected with the certificate named |
 | `TC-19/run.sh` | TC-19 | AC-9 | second-client visibility across one live session: a name created after two failed lookups is found with its bytes, a name removed after the view confirmed it is gone after the window while the held descriptor keeps its bytes, and a child added after an enumeration is found by name and by a later listing |
+| `TC-codex-home-local/run.sh` | TC-codex-home-local | C-6 / C-21 | a codex home created after the client started is picked up by `local.paths` at session allocation: its reads and writes land on this machine, the sibling workdir stays on the daemon, and neither side observes the other's bytes |
 
 ## Fixed or reported
 

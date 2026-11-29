@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -24,11 +25,33 @@ import (
 // emptyRemote is the daemon side of a mount made only of local trees. Any
 // remote call fails loudly: reaching it from a local path is the bug under test,
 // and a silent success would hide it.
-type emptyRemote struct{ calls atomic.Int32 }
+type emptyRemote struct {
+	calls atomic.Int32
+	mu    sync.Mutex
+	paths []string
+}
 
-func (e *emptyRemote) Do(*proto.FxReq) (*proto.FxResp, error) {
+func (e *emptyRemote) Do(req *proto.FxReq) (*proto.FxResp, error) {
 	e.calls.Add(1)
+	e.mu.Lock()
+	e.paths = append(e.paths, req.Path)
+	e.mu.Unlock()
 	return &proto.FxResp{Kind: proto.KNone}, nil
+}
+
+// touched reports whether any request named p or a path below it. An ancestor
+// of a declared local tree is a union directory the view resolves through the
+// daemon on first use; the tree's own entries must never appear here.
+func (e *emptyRemote) touched(p string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []string
+	for _, q := range e.paths {
+		if q == p || strings.HasPrefix(q, p+"/") {
+			out = append(out, q)
+		}
+	}
+	return out
 }
 
 func (e *emptyRemote) ReadFile(string) ([]byte, proto.Attr, error) {
@@ -57,6 +80,16 @@ func mounted(t *testing.T) (mnt, tree string) {
 // that judges locks cannot share the default helper.
 func mountedWith(t *testing.T, mountOptions fuse.MountOptions) (mnt, tree string) {
 	t.Helper()
+	mnt, tree, _ = mountedWithRemote(t, mountOptions)
+	return mnt, tree
+}
+
+// mountedWithRemote also returns the daemon side, so a test can assert that a
+// path never reached it. The counter is the only observable: a local tree that
+// asked the daemon would still answer correctly here, and only the count shows
+// the round trip the design forbids.
+func mountedWithRemote(t *testing.T, mountOptions fuse.MountOptions) (mnt, tree string, remote *emptyRemote) {
+	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no /dev/fuse")
 	}
@@ -75,8 +108,9 @@ func mountedWith(t *testing.T, mountOptions fuse.MountOptions) (mnt, tree string
 		hostDirs[p] = true
 	}
 
+	remote = &emptyRemote{}
 	lay := &Layout{
-		Remote: &emptyRemote{},
+		Remote: remote,
 		// The tree is addressed by its own path inside the sandbox, and the
 		// mount is a separate directory on the host. That is the production
 		// arrangement: the mount point must never sit inside the tree it serves.
@@ -100,7 +134,7 @@ func mountedWith(t *testing.T, mountOptions fuse.MountOptions) (mnt, tree string
 		t.Skipf("cannot mount FUSE here: %v", err)
 	}
 	t.Cleanup(func() { srv.Unmount(); rootNode.Close() })
-	return mnt, tree
+	return mnt, tree, remote
 }
 
 // viewLocal answers the path policy in sandbox terms.
@@ -768,5 +802,41 @@ func TestConflictingWholeFileRecordLockThroughMount(t *testing.T) {
 	}
 	if query.Len != 0 {
 		t.Fatalf("conflicting lock length = %d, want 0 (to the end of the file)", query.Len)
+	}
+}
+
+// A local tree's open, stat and close are host syscalls. They must not produce
+// a daemon request, which is the whole reason a task's codex home is declared
+// local: the bytes are this machine's, so no round trip is needed to answer.
+func TestLocalTreeAccessAsksDaemonNothing(t *testing.T) {
+	mnt, tree, remote := mountedWithRemote(t, fuse.MountOptions{FsName: "rsbx-local-only", DisableSplice: true})
+	if err := os.MkdirAll(filepath.Join(tree, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	host := filepath.Join(tree, "sessions", "rollout.jsonl")
+	if err := os.WriteFile(host, []byte("{\"event\":\"start\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	view := inView(mnt, host)
+	if _, err := os.Stat(view); err != nil {
+		t.Fatalf("stat through mount: %v", err)
+	}
+	f, err := os.Open(view)
+	if err != nil {
+		t.Fatalf("open through mount: %v", err)
+	}
+	body, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("read through mount: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close through mount: %v", err)
+	}
+	if string(body) != "{\"event\":\"start\"}\n" {
+		t.Fatalf("read %q", body)
+	}
+	if asked := remote.touched(tree); len(asked) != 0 {
+		t.Fatalf("local tree access asked the daemon for %v, want no request inside %s", asked, tree)
 	}
 }
