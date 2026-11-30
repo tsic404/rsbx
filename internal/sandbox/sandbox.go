@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -27,6 +28,7 @@ import (
 	"rsbx/internal/fusefs"
 	"rsbx/internal/paths"
 	"rsbx/internal/policy"
+	"rsbx/internal/proto"
 	"rsbx/internal/rpc"
 	"rsbx/internal/workspace"
 )
@@ -184,6 +186,16 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 	p.sessionToken = token
 	p.Remote = rpc.NewFS(p.Target)
 	p.Remote.SetSession(token)
+	if logPath := os.Getenv("ACC_FS_DBG"); logPath != "" {
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			var mu sync.Mutex
+			p.Remote.SetDebug(func(req proto.FxReq) {
+				mu.Lock()
+				fmt.Fprintf(f, "%d\t%s\t%d\n", req.Op, req.Path, req.Handle)
+				mu.Unlock()
+			})
+		}
+	}
 	return p, nil
 }
 
@@ -327,7 +339,8 @@ func mergePaths(writable, readOnly *paths.Set) *paths.Set {
 	for _, r := range readOnly.ReadOnlyRoots() {
 		ro[r] = true
 	}
-	return merged.WithReadOnly(ro)
+	merged = merged.WithReadOnly(ro)
+	return merged.WithPatterns(append(writable.Patterns(), readOnly.Patterns()...))
 }
 
 // targetOf builds the daemon transport. A TLS transport whose configuration

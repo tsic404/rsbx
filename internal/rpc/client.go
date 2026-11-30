@@ -165,9 +165,14 @@ type FS struct {
 	// epoch is the newest mutation epoch this client has adopted. A reply
 	// stamped with an older one was produced before a command the view has
 	// already been told about, so it is not retainable.
-	epoch     uint64
-	closeOnce sync.Once
-	closeErr  error
+	epoch uint64
+	debug func(proto.FxReq)
+	// debugHandles maps a live handle to the path it was opened for, so a
+	// handle-only request can be logged against a name. It is maintained only
+	// while a debug hook is installed.
+	debugHandles map[uint64]string
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 // fxResult is one request's outcome. The error travels with the reply so a
@@ -197,6 +202,41 @@ func (c *FS) OnLost(fn func()) {
 	c.mu.Unlock()
 }
 
+// SetDebug records every outbound filesystem request before it is written.
+// It is a test-only carrier hook for asserting that a path produced no daemon
+// file RPC. Handle-only operations (close, fstat, sync, pread/pwrite) are
+// reported with the path their handle was opened for, because the request
+// itself carries only the handle.
+func (c *FS) SetDebug(fn func(proto.FxReq)) {
+	c.mu.Lock()
+	c.debug = fn
+	c.debugHandles = nil
+	c.mu.Unlock()
+}
+
+// debugNote records the reply side of a request: an open names the handle a
+// later handle-only operation will use, and close releases it. Nothing is
+// tracked without a hook, so a normal run pays no map maintenance.
+func (c *FS) debugNote(req *proto.FxReq, resp *proto.FxResp) {
+	if resp == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.debug == nil {
+		return
+	}
+	switch {
+	case req.Op == proto.FxOpen && resp.Kind == proto.KHandle && resp.Handle != 0:
+		if c.debugHandles == nil {
+			c.debugHandles = map[uint64]string{}
+		}
+		c.debugHandles[resp.Handle] = req.Path
+	case req.Op == proto.FxClose && req.Handle != 0:
+		delete(c.debugHandles, req.Handle)
+	}
+}
+
 // SetSession names the session this client belongs to. It must be called
 // before the first request; the token is an opaque correlation key, never an
 // authorization.
@@ -213,6 +253,18 @@ func (c *FS) Do(req *proto.FxReq) (*proto.FxResp, error) {
 		return nil, err
 	}
 	req.ID = id
+	c.mu.Lock()
+	debug := c.debug
+	debugPath := req.Path
+	if debugPath == "" && req.Handle != 0 {
+		debugPath = c.debugHandles[req.Handle]
+	}
+	c.mu.Unlock()
+	if debug != nil {
+		logged := *req
+		logged.Path = debugPath
+		debug(logged)
+	}
 	c.wmu.Lock()
 	if c.ctx.Err() != nil {
 		c.wmu.Unlock()
@@ -251,6 +303,7 @@ func (c *FS) Do(req *proto.FxReq) (*proto.FxResp, error) {
 			return nil, res.err
 		}
 		resp := res.resp
+		c.debugNote(req, resp)
 		c.markStale(resp)
 		if resp.Kind == proto.KErr || resp.Errno != 0 {
 			errno := syscall.Errno(resp.Errno)

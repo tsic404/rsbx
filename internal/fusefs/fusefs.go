@@ -63,6 +63,15 @@ type Layout struct {
 	Remote Remote
 	// Local contains explicit writable or read-only host configuration trees.
 	Local LocalPaths
+	// DynamicLocal are glob patterns that may match a directory created after
+	// the mount exists. They are evaluated against the written path only; a
+	// match makes that directory a local tree, the same as if it had existed
+	// when the session started.
+	DynamicLocal []DynamicPattern
+	// DisableDynamicRefresh keeps dynamic globs from being re-evaluated at
+	// runtime. Tests use it to prove a case depends on the refresh path rather
+	// than on startup state.
+	DisableDynamicRefresh bool
 	// ExecPaths enumerates exact host executable assets, including aliases.
 	ExecPaths []string
 	// RuntimePaths enumerates concrete read-only loader/interpreter/library files.
@@ -78,6 +87,17 @@ type Layout struct {
 	HostDirs map[string]bool
 	// SystemLinks supplies explicit structural sandbox links when needed.
 	SystemLinks map[string]string
+}
+
+// DynamicPattern is a glob rule evaluated at lookup time for paths that do
+// not already resolve to a local tree. AnchorResolved, when present, is the
+// already-validated local anchor boundary; workers must pin from it rather than
+// re-resolving the configured anchor against a path that may have moved.
+type DynamicPattern struct {
+	Glob           string
+	Anchor         string
+	AnchorResolved string
+	ReadOnly       bool
 }
 
 type Node struct {
@@ -209,14 +229,37 @@ func attrOf(mode uint32, size uint64, ino uint64) fuse.Attr {
 
 func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
 	p := path.Join(n.currentPath(), name)
+	// A path the configuration declares local may not fall through to the
+	// daemon when the rule cannot be applied: the daemon's same-named entry is
+	// the wrong content, and answering with it would silently move the name to
+	// the other side. A rule that matched but cannot resolve yet keeps its
+	// zero cache timeout below, so a late anchor is re-evaluated on the next
+	// lookup instead of being remembered as absent.
+	matched, err := n.state.RefreshDynamicMatched(p)
+	if err != nil {
+		if errno := errnoFromErr(err); errno != 0 && errno != syscall.ENOENT {
+			return nil, errno
+		}
+		if matched {
+			return nil, syscall.ENOENT
+		}
+	}
 	src, errno := n.lookupBacking(p)
 	if errno != 0 {
+		if errno == syscall.ENOENT {
+			if _, _, _, _, ok := n.state.dynamicTreeFor(p); ok {
+				z := time.Duration(0)
+				out.SetEntryTimeout(z)
+				out.SetAttrTimeout(z)
+			}
+		}
 		return nil, errno
 	}
 	return n.newEntry(ctx, p, src, out), 0
 }
 
 func (n *Node) lookupBacking(p string) (backing, syscall.Errno) {
+	r := n.state.route(p)
 	// A result this view already holds is answered without the daemon. A name
 	// this session created is never retained, so it is absent here and its
 	// query below reaches the daemon.
@@ -224,12 +267,11 @@ func (n *Node) lookupBacking(p string) (backing, syscall.Errno) {
 		// A retained answer describes the daemon's tree. This path may belong to
 		// a declared local tree, an asset or a mount point instead, so the route
 		// decides whether the answer is usable at all.
-		switch n.state.route(p).kind {
+		switch r.kind {
 		case sourceRemote, sourceUnion:
 			return held, 0
 		}
 	}
-	r := n.state.route(p)
 	src := backing{kind: r.kind, attr: r.attr, readOnly: r.readOnly, link: r.link, tree: r.tree}
 	switch r.kind {
 	case sourceHost:
@@ -551,7 +593,7 @@ func (n *Node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 		}
 	}
 	h.dir, h.path, h.lay, h.state = true, p, n.lay, n.state
-	h.overlay = n.state.children[p]
+	h.overlay = n.state.overlay(p)
 	return h, 0, 0
 }
 
@@ -1323,6 +1365,9 @@ func (n *Node) openRemote(p string, flags uint32, mode uint32) (*handle, uint64,
 
 func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
 	p := path.Join(n.currentPath(), name)
+	if errno := n.refreshDynamicErrno(p); errno != 0 {
+		return nil, nil, 0, errno
+	}
 	r := n.state.route(p)
 	if r.kind == sourceSynthetic {
 		if kind(r.attr.Mode) == proto.SIFREG {
@@ -1356,6 +1401,9 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 
 func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
 	p := path.Join(n.currentPath(), name)
+	if errno := n.refreshDynamicErrno(p); errno != 0 {
+		return nil, errno
+	}
 	r := n.state.route(p)
 	switch r.kind {
 	case sourceSynthetic:
@@ -1367,6 +1415,9 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	case sourceHost:
 		if r.readOnly {
 			return nil, syscall.EROFS
+		}
+		if err := r.tree.ensureParent(r.relative); err != nil {
+			return nil, errnoFromErr(err)
 		}
 		parent, child, err := r.tree.parent(r.relative)
 		if err != nil {
@@ -1398,6 +1449,9 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 
 func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 	p := path.Join(n.currentPath(), name)
+	if errno := n.refreshDynamicErrno(p); errno != 0 {
+		return errno
+	}
 	r := n.state.route(p)
 	switch r.kind {
 	case sourceHost:
@@ -1433,6 +1487,9 @@ func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 
 func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	p := path.Join(n.currentPath(), name)
+	if errno := n.refreshDynamicErrno(p); errno != 0 {
+		return errno
+	}
 	r := n.state.route(p)
 	switch r.kind {
 	case sourceHost:
@@ -1470,6 +1527,9 @@ func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
 
 func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
 	p := path.Join(n.currentPath(), name)
+	if errno := n.refreshDynamicErrno(p); errno != 0 {
+		return nil, errno
+	}
 	r := n.state.route(p)
 	attr := proto.Attr{Mode: proto.SIFLNK | 0o777, Size: uint64(len(target))}
 	src := backing{kind: sourceRemote, attr: attr, link: target}
@@ -1509,6 +1569,9 @@ func (n *Node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 		return nil, syscall.EPERM
 	}
 	p := path.Join(n.currentPath(), name)
+	if errno := n.refreshDynamicErrno(p); errno != 0 {
+		return nil, errno
+	}
 	r := n.state.route(p)
 	switch tn.src.kind {
 	case sourceHost:
@@ -1569,7 +1632,7 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	}
 	switch oldRoute.kind {
 	case sourceHost:
-		if oldRoute.readOnly || newRoute.readOnly || n.state.directories[from] || n.state.directories[to] {
+		if oldRoute.readOnly || newRoute.readOnly || n.state.isDirectory(from) || n.state.isDirectory(to) {
 			return syscall.EROFS
 		}
 		oldParent, oldName, err := oldRoute.tree.parent(oldRoute.relative)
@@ -1668,6 +1731,20 @@ func respErrno(resp *proto.FxResp) syscall.Errno {
 // call names its errno, and only an error that carries none is guessed from
 // text.
 func errnoFromErr(err error) syscall.Errno { return syserrno.Of(err) }
+
+// refreshDynamicErrno re-evaluates runtime local globs before a mutation. A
+// path the configuration declares local must not fall through to the daemon
+// when the refresh cannot be applied.
+func (n *Node) refreshDynamicErrno(p string) syscall.Errno {
+	err := n.state.RefreshDynamic(p)
+	if err == nil {
+		return 0
+	}
+	if errno := errnoFromErr(err); errno != 0 {
+		return errno
+	}
+	return syscall.EIO
+}
 
 // errnoOf is the text-only form, for a daemon reply whose detail string is
 // all the transport kept.

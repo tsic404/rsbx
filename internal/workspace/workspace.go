@@ -84,6 +84,37 @@ func Validate(spec Spec) error {
 			return fmt.Errorf("workspace seed %s overlaps local tree %s: private local material must not be sent to the daemon", spec.Seed, tree)
 		}
 	}
+	// A glob that matched nothing at startup can still match this workspace or
+	// its subtree once the task directory exists. The view would then route
+	// part of the daemon's tree to this machine after initialization, so the
+	// potential intersection is refused here, before anything is written.
+	//
+	// The two sides are judged in different coordinates on purpose. The
+	// workspace names a path in the daemon's tree, so it is compared as the
+	// view routes it: by the literal rule. Resolving the rule through this
+	// machine's aliases would let a local name decide what the daemon's tree
+	// contains and falsely reject a remote workspace that only shares that
+	// local name. The seed is read on this machine, so it is compared where it
+	// really resolves: a rule that reaches the seed only through an alias would
+	// otherwise pass and then send private local material to the daemon.
+	seedPath := spec.Seed
+	if seedPath != "" {
+		if resolved, err := paths.ResolveExisting(seedPath); err == nil {
+			seedPath = resolved
+		}
+	}
+	for _, pat := range spec.Local.Patterns() {
+		if pat.Intersects(spec.Path) {
+			return fmt.Errorf("workspace %s could intersect local glob %s: a task workspace belongs to the daemon's tree, not to this machine", spec.Path, pat.Glob)
+		}
+		if spec.Seed == "" {
+			continue
+		}
+		canonical := pat.Canonical()
+		if pat.Intersects(seedPath) || canonical.Intersects(seedPath) {
+			return fmt.Errorf("workspace seed %s could intersect local glob %s: private local material must not be sent to the daemon", spec.Seed, pat.Glob)
+		}
+	}
 	return nil
 }
 

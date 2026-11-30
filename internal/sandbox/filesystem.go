@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"rsbx/internal/config"
+	"rsbx/internal/fusefs"
 	"rsbx/internal/paths"
 	"rsbx/internal/workspace"
 )
@@ -42,6 +43,21 @@ type filesystemSpec struct {
 	// killed and never runs its own cleanup.
 	Resources    []sessionResource `json:"resources"`
 	RuntimePaths []string          `json:"runtime_paths"`
+	// DynamicLocal carries the configured glob rules that may match a tree
+	// created after the mount exists. Expanded roots in Config.Local cover what
+	// existed at session start; these patterns cover what appears later.
+	DynamicLocal []dynamicLocalSpec `json:"dynamic_local,omitempty"`
+	// DisableDynamicRefresh is a test-only negative control: when set, dynamic
+	// globs are not re-evaluated after mount. It proves a carrier depends on the
+	// runtime refresh path.
+	DisableDynamicRefresh bool `json:"disable_dynamic_refresh,omitempty"`
+}
+
+type dynamicLocalSpec struct {
+	Glob           string `json:"glob"`
+	Anchor         string `json:"anchor"`
+	AnchorResolved string `json:"anchor_resolved,omitempty"`
+	ReadOnly       bool   `json:"read_only,omitempty"`
 }
 
 type filesystemReady struct {
@@ -369,6 +385,10 @@ func runFilesystem(fd int) int {
 	layout := plan.Layout()
 	layout.ExecPaths = spec.Config.Local.Allow
 	layout.RuntimePaths = spec.RuntimePaths
+	for _, pat := range spec.DynamicLocal {
+		layout.DynamicLocal = append(layout.DynamicLocal, fusefs.DynamicPattern{Glob: pat.Glob, Anchor: pat.Anchor, AnchorResolved: pat.AnchorResolved, ReadOnly: pat.ReadOnly})
+	}
+	layout.DisableDynamicRefresh = spec.DisableDynamicRefresh
 	srv, err := plan.mountRoot(layout)
 	if err != nil {
 		// No server is available to unmount. Only release the session's
@@ -430,7 +450,7 @@ func (p *Plan) refreshSessionPaths() error {
 	if err != nil {
 		return err
 	}
-	p.Local = p.Local.With(writable).With(readOnly)
+	p.Local = p.Local.With(writable).With(readOnly).WithResolvedAnchors()
 	if p.Workspace == nil {
 		return nil
 	}
@@ -474,6 +494,15 @@ func (p *Plan) allocateSession() error {
 				}
 				if within(canonicalBase, canonicalRoot) || within(canonicalRoot, canonicalBase) {
 					return fmt.Errorf("session control directory %s overlaps local content tree %s", base, root)
+				}
+			}
+			// The control base is created on this machine, so both sides are
+			// compared where they really resolve. The literal spelling is
+			// checked too: a rule that names this path exactly is a conflict
+			// even when nothing exists yet to resolve.
+			for _, pat := range p.Local.Patterns() {
+				if pat.Intersects(base) || pat.Canonical().Intersects(canonicalBase) {
+					return fmt.Errorf("session control directory %s could intersect local glob %s", base, pat.Glob)
 				}
 			}
 		}
@@ -548,6 +577,19 @@ func (p *Plan) StartFilesystem(ctx context.Context) error {
 	return nil
 }
 
+// dynamicLocalSpecs freezes the glob rules the worker receives. It copies the
+// controller's already-validated AnchorResolved verbatim: the control-directory
+// and seed checks use the same Pattern.Canonical() coordinate, so the worker
+// pins exactly the boundary that was validated.
+func (p *Plan) dynamicLocalSpecs() []dynamicLocalSpec {
+	patterns := p.Local.Patterns()
+	specs := make([]dynamicLocalSpec, 0, len(patterns))
+	for _, pat := range patterns {
+		specs = append(specs, dynamicLocalSpec{Glob: pat.Glob, Anchor: pat.Anchor, AnchorResolved: pat.AnchorResolved, ReadOnly: pat.ReadOnly})
+	}
+	return specs
+}
+
 func (p *Plan) startFilesystem(ctx context.Context) error {
 	cfg := *p.Cfg
 	cfg.Local = p.Cfg.Local
@@ -565,6 +607,8 @@ func (p *Plan) startFilesystem(ctx context.Context) error {
 		Cache: p.Cache, SessionID: p.sessionID, Session: p.sessionToken,
 		RuntimePaths: p.Exec.RuntimePaths(),
 	}
+	spec.DynamicLocal = p.dynamicLocalSpecs()
+	spec.DisableDynamicRefresh = testDisableDynamicRefresh()
 	// Pin this session's allocated directories so the worker can release
 	// them itself when the controller is killed before its own cleanup.
 	resources, err := p.filesystemResources()

@@ -1,6 +1,11 @@
 package paths
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestMatchNestedTakesPrecedence(t *testing.T) {
 	ro, err := New([]string{"/usr"}, true)
@@ -108,5 +113,212 @@ func TestWithAddsRulesAndKeepsReadOnlyPrecedence(t *testing.T) {
 	}
 	if merged := snapshot.With(snapshotRO); merged.Writable("/state/file") {
 		t.Error("a duplicate writable snapshot entry survived a read-only merge")
+	}
+}
+
+func TestPatternsKeepGlobForCreatedLater(t *testing.T) {
+	s, err := New([]string{"/work/*/*/codex-home"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.Patterns()
+	if len(got) != 1 || got[0].Glob != "/work/*/*/codex-home" || got[0].ReadOnly {
+		t.Fatalf("Patterns = %+v, want the writable codex-home glob", got)
+	}
+}
+
+func TestWithReadOnlyWinsOverWritablePattern(t *testing.T) {
+	writable, err := New([]string{"/work/*/*/codex-home"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := New([]string{"/work/*/*/codex-home"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := writable.With(readOnly)
+	got := merged.Patterns()
+	if len(got) != 1 || got[0].Glob != "/work/*/*/codex-home" || !got[0].ReadOnly {
+		t.Fatalf("Patterns = %+v, want one read-only codex-home glob", got)
+	}
+}
+
+func TestWithPatternsAddsGlob(t *testing.T) {
+	base, err := New([]string{"/static"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pats, err := New([]string{"/work/*/*/codex-home"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := base.WithPatterns(pats.Patterns())
+	got := merged.Patterns()
+	if len(got) != 1 || got[0].Glob != "/work/*/*/codex-home" {
+		t.Fatalf("Patterns after WithPatterns = %+v", got)
+	}
+}
+
+func TestPatternIntersectsTree(t *testing.T) {
+	pat := Pattern{Glob: "/work/*/*/codex-home", Anchor: "/work"}
+	cases := []struct {
+		tree string
+		want bool
+	}{
+		{"/work/device/task/codex-home", true},
+		{"/work/device/task/codex-home/state", true},
+		{"/work/device/task/workdir", false},
+		{"/work/device/task", true},
+		{"/other/codex-home", false},
+	}
+	for _, c := range cases {
+		if got := pat.Intersects(c.tree); got != c.want {
+			t.Errorf("Intersects(%q) = %v, want %v", c.tree, got, c.want)
+		}
+	}
+}
+
+func TestPatternIntersectsDescendantOfRemoteWorkspace(t *testing.T) {
+	pat := Pattern{Glob: "/work/*/*/codex-home", Anchor: "/work"}
+	if !pat.Intersects("/work/device/task/workdir") {
+		// The glob is not deeper than this workspace, so it cannot name a child
+		// of it; a sibling name is the normal layout.
+		return
+	}
+	t.Fatal("sibling codex-home glob intersected a workdir tree")
+}
+
+// The anchor may be a symlink whose tail does not exist yet. Resolving only the
+// existing prefix keeps the literal spelling when it is really a different
+// place: an alias to a control directory must compare at the resolved
+// coordinate, because the session itself creates the missing tail later.
+func TestPatternCanonicalResolvesAliasWithMissingTail(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	pat := Pattern{
+		Glob:   filepath.Join(alias, "sessions", "*"),
+		Anchor: filepath.Join(alias, "sessions"),
+	}
+	canonical := pat.Canonical()
+	if !canonical.Intersects(filepath.Join(real, "sessions", "s1")) {
+		t.Fatalf("canonical pattern %+v missed the resolved control path", canonical)
+	}
+	if pat.Intersects(filepath.Join(real, "sessions", "s1")) {
+		t.Fatal("literal pattern unexpectedly matched the resolved path")
+	}
+}
+
+func TestResolveExistingKeepsMissingTail(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveExisting(filepath.Join(alias, "missing", "tail"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(real, "missing", "tail")
+	if got != want {
+		t.Fatalf("ResolveExisting = %q, want %q", got, want)
+	}
+}
+
+func TestPatternCanonicalRootAliasNoDoubleSlash(t *testing.T) {
+	base := t.TempDir()
+	alias := filepath.Join(base, "alias-root")
+	if err := os.Symlink("/", alias); err != nil {
+		t.Fatal(err)
+	}
+	pat := Pattern{Glob: filepath.Join(alias, "*", "codex-home"), Anchor: alias}
+	canonical := pat.Canonical()
+	if canonical.Anchor != "/" {
+		t.Fatalf("canonical anchor = %q, want the filesystem root", canonical.Anchor)
+	}
+	if strings.Contains(canonical.Glob, "//") {
+		t.Fatalf("canonical glob has double slash: %q", canonical.Glob)
+	}
+	if !canonical.Intersects(filepath.Join("/srv", "codex-home")) {
+		t.Fatalf("canonical pattern %+v missed a root-level match", canonical)
+	}
+	if canonical.Intersects(filepath.Join("/srv", "nested", "codex-home")) {
+		t.Fatal("root alias pattern matched a deeper tree than its suffix allows")
+	}
+}
+
+func TestPatternIntersectsLiteralGlobCharsInAnchor(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "d[1]")
+	if err := os.MkdirAll(filepath.Join(dir, "s1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pat := Pattern{Glob: filepath.Join(dir, "*", "codex-home"), Anchor: dir}
+	if !pat.Intersects(filepath.Join(dir, "s1", "codex-home")) {
+		t.Fatalf("literal bracket anchor was misinterpreted: %+v", pat)
+	}
+	if pat.Intersects(filepath.Join(base, "d1", "s1", "codex-home")) {
+		t.Fatal("literal bracket anchor matched a glob-expanded name")
+	}
+	canonical := pat.Canonical()
+	if !canonical.Intersects(filepath.Join(dir, "s1", "codex-home")) {
+		t.Fatalf("canonical literal bracket anchor missed: %+v", canonical)
+	}
+	if canonical.Intersects(filepath.Join(base, "d1", "s1", "codex-home")) {
+		t.Fatal("canonical literal bracket anchor matched a glob-expanded name")
+	}
+}
+
+// Canonical is the coordinate both the control-directory check and the seed
+// check compare against. It must consume the frozen AnchorResolved, not
+// re-resolve the configured alias: a retargeted alias after the session rule
+// set was frozen cannot move the boundary either check used.
+func TestPatternCanonicalUsesFrozenAnchor(t *testing.T) {
+	base := t.TempDir()
+	authorized := filepath.Join(base, "authorized")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(filepath.Join(authorized, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outside, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(authorized, alias); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := New([]string{filepath.Join(alias, "sessions", "*")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := raw.WithResolvedAnchors()
+	if got := frozen.Patterns()[0].AnchorResolved; got != filepath.Join(authorized, "sessions") {
+		t.Fatalf("frozen anchor = %q, want %q", got, filepath.Join(authorized, "sessions"))
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, alias); err != nil {
+		t.Fatal(err)
+	}
+	canonical := frozen.Patterns()[0].Canonical()
+	if canonical.Anchor != filepath.Join(authorized, "sessions") {
+		t.Fatalf("canonical re-resolved to %q after the alias moved", canonical.Anchor)
+	}
+	if !canonical.Intersects(filepath.Join(authorized, "sessions", "s1")) {
+		t.Fatal("frozen canonical coordinate stopped matching the validated boundary")
+	}
+	if canonical.Intersects(filepath.Join(outside, "sessions", "s1")) {
+		t.Fatal("canonical followed the retargeted alias")
 	}
 }

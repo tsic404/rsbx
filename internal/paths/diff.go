@@ -33,5 +33,5 @@ func (s *Set) With(other *Set) *Set {
 		out = append(out, byPrefix[prefix])
 	}
 	sortRules(out)
-	return &Set{rules: out}
+	return &Set{rules: out, patterns: mergePatterns(s.patterns, other.patterns)}
 }

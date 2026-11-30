@@ -481,3 +481,76 @@ func TestEnsureAcceptsWorkspaceNestedUnderTheSeedName(t *testing.T) {
 		t.Fatalf("initialization followed its own output: %v", err)
 	}
 }
+
+// The seed is read on this machine, so a rule that reaches it only through an
+// alias still describes private local material. Comparing the literal spelling
+// would accept the spec and then send the seed to the daemon.
+func TestValidateSeedUsesResolvedLocalPath(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	seed := filepath.Join(real, "sessions", "s1")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seed, "state"), []byte("private\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	// The rule names the real tree; the seed is spelled through the alias.
+	local, err := paths.New([]string{filepath.Join(real, "sessions", "*", "codex-home")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := workspace.Spec{
+		Path:  filepath.Join(base, "remote", "workdir"),
+		Seed:  filepath.Join(alias, "sessions", "s1"),
+		Local: local,
+	}
+	err = workspace.Validate(spec)
+	if err == nil {
+		t.Fatal("seed reachable only through an alias was accepted")
+	}
+	if !strings.Contains(err.Error(), "seed") {
+		t.Fatalf("refusal did not name the seed: %v", err)
+	}
+}
+
+// A remote workspace is judged by the literal sandbox view, not by where this
+// machine's aliases resolve. These paths are exactly the discriminating case:
+// they match the rule's resolved local coordinate, so the old canonical check
+// refused them, but they do not match the written view rule, so the daemon owns
+// them and the session must start.
+func TestValidateRemoteWorkspaceUsesLiteralLocalPattern(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(real, "sessions", "s1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	local, err := paths.New([]string{filepath.Join(alias, "sessions", "*", "codex-home")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pat := local.Patterns()[0]
+	for _, remote := range []string{
+		filepath.Join(real, "sessions", "s1", "codex-home"),
+		filepath.Join(real, "sessions", "s1", "codex-home", "state"),
+	} {
+		if pat.Intersects(remote) {
+			t.Fatalf("test is not discriminating: literal rule intersects %s", remote)
+		}
+		if !pat.Canonical().Intersects(remote) {
+			t.Fatalf("test is not discriminating: canonical form does not intersect %s", remote)
+		}
+		spec := workspace.Spec{Path: remote, Local: local}
+		if err := workspace.Validate(spec); err != nil {
+			t.Fatalf("remote workspace %s matching only the local canonical form was rejected: %v", remote, err)
+		}
+	}
+}

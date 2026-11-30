@@ -29,8 +29,17 @@
 #   CLIENT_INIT / DAEMON_INIT  expected init names (measured when unset)
 set -u
 
+INVOKE_DIR=$(pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 cd "$HERE" || exit 1
+
+# A relative ACC_BIN is relative to where the caller ran this script, not to
+# the carrier's own directory. Resolve it before any carrier cd's away, so the
+# binaries under test are found instead of silently falling back to the images.
+if [ -n "${ACC_BIN:-}" ] && [ "${ACC_BIN#/}" = "$ACC_BIN" ]; then
+  ACC_BIN="$INVOKE_DIR/$ACC_BIN"
+  export ACC_BIN
+fi
 
 if [ $# -gt 0 ]; then
   carriers=("$@")

@@ -61,6 +61,12 @@ entry = "/bin/sh"
 # stay outside sandbox.mount and sandbox.cache: a session's control
 # directories cannot live inside content it serves. That overlap is refused
 # when the session is allocated, naming the two paths.
+#
+# Globs are re-evaluated while the mount is live. A task directory created
+# after the sandbox started still becomes local when a path below it is first
+# looked up or created, so a daemon-started codex-home does not fall through
+# to the remote tree. The matched directory is created on this machine if it
+# does not exist yet; it stays local for the rest of that mount.
 paths = []
 
 # Explicit read-only local resource trees. Shared libraries required by the
