@@ -77,6 +77,8 @@ type mountState struct {
 	links       map[string]string
 	children    map[string][]proto.DirEntry
 	err         error
+	dynamic     []DynamicPattern
+	noRefresh   bool
 
 	// retained holds results the view may answer without the daemon: one entry
 	// per sandbox path, and one listing per enumerated directory. Both are read
@@ -145,6 +147,8 @@ func newMountState(l *Layout) *mountState {
 		listings: map[dirID]retainedListing{},
 		dirIDs:   map[string]dirFact{},
 	}
+	s.dynamic = append([]DynamicPattern(nil), l.DynamicLocal...)
+	s.noRefresh = l.DisableDynamicRefresh
 	if l.Local != nil {
 		for _, prefix := range l.Local.Roots() {
 			if !path.IsAbs(prefix) {
@@ -152,7 +156,8 @@ func newMountState(l *Layout) *mountState {
 				continue
 			}
 			prefix = path.Clean(prefix)
-			tree := openLocalTree(prefix, !l.Local.Writable(prefix))
+			readOnly := !l.Local.Writable(prefix)
+			tree := openLocalTree(prefix, readOnly)
 			s.trees = append(s.trees, tree)
 			s.setError(tree.err)
 			s.addAncestors(prefix)
@@ -235,6 +240,260 @@ func (s *mountState) addAncestors(filename string) {
 	}
 }
 
+func (s *mountState) hasTree(prefix string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.trees {
+		if s.trees[i].prefix == prefix {
+			return true
+		}
+	}
+	return false
+}
+
+// installTree adds one local tree pinned from the pattern's authorized anchor.
+// It creates nothing: a lookup of a missing dynamic root must report ENOENT and
+// leave both machines untouched, and the first explicit mkdir must be the
+// operation that creates the directory with the caller's mode. The tree keeps
+// the nearest existing directory pinned together with the missing suffix, so
+// later creates walk it one constrained component at a time.
+//
+// anchorResolved is the boundary validated before the mount started. When it is
+// present the worker pins from it without re-resolving the configured anchor
+// through this machine's symlinks, so an alias planted after validation cannot
+// move the authorized boundary.
+//
+// A published tree's permission is a property of the rule that selected it and
+// never changes afterwards: the rule set is fixed when the mount is built, so
+// the same prefix always resolves to the same value, and a reader that already
+// holds the tree through route() must never observe it being rewritten. A
+// failed open is not registered either, so a later lookup re-evaluates the
+// rule instead of remembering a transient failure.
+func (s *mountState) installTree(prefix, anchor, anchorResolved string, readOnly bool) error {
+	if !path.IsAbs(prefix) {
+		return fmt.Errorf("local tree %q is not absolute", prefix)
+	}
+	prefix = path.Clean(prefix)
+	if !path.IsAbs(anchor) {
+		return fmt.Errorf("local tree %q has no absolute anchor", prefix)
+	}
+	anchor = path.Clean(anchor)
+	if s.hasTree(prefix) {
+		return nil
+	}
+	pinRoot := anchor
+	pinFromResolved := false
+	if anchorResolved != "" {
+		if !path.IsAbs(anchorResolved) {
+			return fmt.Errorf("local tree %q has no absolute resolved anchor", prefix)
+		}
+		pinRoot = path.Clean(anchorResolved)
+		pinFromResolved = true
+	}
+	var realAnchor, anchorTail string
+	var err error
+	if pinFromResolved {
+		realAnchor, anchorTail, err = pinResolvedAnchor(pinRoot)
+	} else {
+		realAnchor, anchorTail, err = pinAnchor(pinRoot)
+	}
+	if err != nil {
+		return fmt.Errorf("local tree %q: resolve anchor %s: %w", prefix, anchor, err)
+	}
+	relative, err := filepath.Rel(anchor, prefix)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, "../") {
+		if err == nil {
+			err = syscall.EPERM
+		}
+		return fmt.Errorf("local tree %q is outside its anchor %s: %w", prefix, anchor, err)
+	}
+	if relative != "." && relative != "" {
+		anchorTail = path.Join(anchorTail, relative)
+	}
+	tree := openLocalTreeRelative(realAnchor, anchorTail, prefix, readOnly)
+	if tree.err != nil {
+		return tree.err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.trees {
+		if s.trees[i].prefix == prefix {
+			if tree.fd != nil {
+				_ = tree.fd.Close()
+			}
+			return nil
+		}
+	}
+	s.trees = append(s.trees, tree)
+	s.addAncestors(prefix)
+	sort.Slice(s.trees, func(i, j int) bool { return len(s.trees[i].prefix) > len(s.trees[j].prefix) })
+	s.compileChildren()
+	return nil
+}
+
+// pinAnchor resolves the longest existing prefix of anchor through this
+// machine's symlinks and returns it together with the components that do not
+// exist yet. The caller pins the returned directory and walks the tail one
+// component at a time with O_NOFOLLOW, so a symlink that appears later in the
+// tail is an error instead of extra local authorization.
+func pinAnchor(anchor string) (string, string, error) {
+	var tail []string
+	for current := anchor; ; {
+		real, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			parts := make([]string, 0, len(tail))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(real), path.Join(parts...), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", "", err
+		}
+		tail = append(tail, filepath.Base(current))
+		current = parent
+	}
+}
+
+// pinResolvedAnchor pins a boundary that was already resolved and validated at
+// session setup. It never calls EvalSymlinks on the configured anchor: the
+// validated boundary is the authority, and re-resolving a path that may have
+// moved could authorize a directory that was never checked.
+func pinResolvedAnchor(anchor string) (string, string, error) {
+	if !path.IsAbs(anchor) {
+		return "", "", syscall.EPERM
+	}
+	anchor = filepath.Clean(anchor)
+	var tail []string
+	for current := anchor; ; {
+		dir, err := pinHostDirectoryPath(current)
+		if err == nil {
+			_ = dir.Close()
+			parts := make([]string, 0, len(tail))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(current), path.Join(parts...), nil
+		}
+		if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, os.ErrNotExist) {
+			return "", "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", "", err
+		}
+		tail = append(tail, filepath.Base(current))
+		current = parent
+	}
+}
+
+func (s *mountState) dynamicTreeFor(p string) (prefix, anchor, anchorResolved string, readOnly, ok bool) {
+	if len(s.dynamic) == 0 || !strings.HasPrefix(p, "/") {
+		return "", "", "", false, false
+	}
+	candidate := path.Clean(p)
+	for {
+		matched := false
+		ro := false
+		selectedAnchor := ""
+		selectedResolved := ""
+		for _, pat := range s.dynamic {
+			globAnchor := pat.Anchor
+			if globAnchor == "" {
+				globAnchor = patternAnchor(pat.Glob)
+			}
+			hit, err := path.Match(pat.Glob, candidate)
+			if err == nil && hit {
+				matched = true
+				ro = ro || pat.ReadOnly
+				if len(globAnchor) > len(selectedAnchor) {
+					selectedAnchor = globAnchor
+					selectedResolved = pat.AnchorResolved
+				}
+			}
+		}
+		if matched {
+			return candidate, selectedAnchor, selectedResolved, ro, true
+		}
+		if candidate == "/" {
+			return "", "", "", false, false
+		}
+		candidate = path.Dir(candidate)
+	}
+}
+
+func patternAnchor(glob string) string {
+	i := strings.IndexAny(glob, "*?[")
+	if i < 0 {
+		return path.Dir(glob)
+	}
+	prefix := glob[:i]
+	if strings.HasSuffix(prefix, "/") {
+		return path.Clean(prefix)
+	}
+	return path.Dir(prefix)
+}
+
+// RefreshDynamicMatched installs any configured glob match for p and reports
+// whether a rule covered the path. It is cheap when no glob covers the path or
+// the tree is already present. The change affects later lookups; stale retained
+// answers for the new local prefix are dropped so the next lookup consults the
+// fresh route.
+//
+// A matched rule that cannot be applied is an error, and the caller must answer
+// from this machine rather than fall back to the daemon: remote content under a
+// name this machine's configuration claims would move the path across the
+// boundary. Because a failed open leaves no tree registered, a later call
+// re-evaluates the rule, so an anchor that appears late is still picked up.
+//
+// It never creates directories on this machine. A pure lookup of a declared
+// local path that does not exist must still report ENOENT; only an explicit
+// mkdir/create reaches install and the constrained ensureParent walk.
+func (s *mountState) RefreshDynamicMatched(p string) (bool, error) {
+	if s.noRefresh {
+		return false, nil
+	}
+	prefix, anchor, anchorResolved, readOnly, ok := s.dynamicTreeFor(p)
+	if !ok {
+		return false, nil
+	}
+	if s.hasTree(prefix) {
+		return true, nil
+	}
+	if err := s.installTree(prefix, anchor, anchorResolved, readOnly); err != nil {
+		return true, err
+	}
+	s.cacheMu.Lock()
+	for name := range s.resolved {
+		if name == prefix || strings.HasPrefix(name, prefix+"/") {
+			delete(s.resolved, name)
+		}
+	}
+	for name := range s.dirIDs {
+		if name == prefix || strings.HasPrefix(name, prefix+"/") {
+			delete(s.dirIDs, name)
+		}
+	}
+	for id, held := range s.listings {
+		if held.at == prefix || strings.HasPrefix(held.at, prefix+"/") {
+			delete(s.listings, id)
+		}
+	}
+	s.cacheMu.Unlock()
+	return true, nil
+}
+
+// RefreshDynamic is the error-only form, for mutations that already refuse
+// every failure.
+func (s *mountState) RefreshDynamic(p string) error {
+	_, err := s.RefreshDynamicMatched(p)
+	return err
+}
 func (s *mountState) compileChildren() {
 	entries := map[string]map[string]uint32{}
 	add := func(filename string, mode uint32) {
@@ -282,6 +541,8 @@ func (s *mountState) compileChildren() {
 }
 
 func (s *mountState) route(filename string) route {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if asset, exists := s.assets[filename]; exists {
 		return route{kind: sourceHost, asset: asset, readOnly: true}
 	}
@@ -306,6 +567,18 @@ func (s *mountState) route(filename string) route {
 		}
 	}
 	return route{kind: sourceRemote}
+}
+
+func (s *mountState) overlay(p string) []proto.DirEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]proto.DirEntry(nil), s.children[p]...)
+}
+
+func (s *mountState) isDirectory(p string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.directories[p]
 }
 
 // freshness is the generation a daemon request was sent in. A result may be
@@ -453,24 +726,15 @@ func (s *mountState) retainedListing(id dirID) ([]proto.DirEntry, bool) {
 func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, volatile bool, sent freshness) {
 	until := time.Now().Add(EntryRetention)
 	kept := append([]proto.DirEntry(nil), ents...)
-	s.cacheMu.Lock()
-	if sent.epoch != s.epoch {
-		// A reply from a connection that is gone neither stores its listing nor
-		// removes what the current connection has already obtained.
-		s.cacheMu.Unlock()
-		return
+	type candidate struct {
+		name string
+		attr proto.Attr
 	}
-	if volatile {
-		delete(s.listings, id)
-		if at != "" {
-			s.forgetListingLocked(at)
-		}
-		s.cacheMu.Unlock()
-		return
-	}
+	var candidates []candidate
 	if at != "" {
-		covered := make(map[string]bool, len(s.children[at]))
-		for _, entry := range s.children[at] {
+		overlay := s.overlay(at)
+		covered := make(map[string]bool, len(overlay))
+		for _, entry := range overlay {
 			covered[entry.Name] = true
 		}
 		for _, entry := range kept {
@@ -488,16 +752,34 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 			default:
 				continue
 			}
-			if cur, exists := s.resolved[child]; exists && cur.seq > sent.seq {
-				continue
-			}
-			s.resolved[child] = retainedResult{
-				src:       backing{kind: sourceRemote, attr: entry.Attr},
-				until:     until,
-				seq:       sent.seq,
-				parent:    id,
-				prefilled: true,
-			}
+			candidates = append(candidates, candidate{name: child, attr: entry.Attr})
+		}
+	}
+	s.cacheMu.Lock()
+	if sent.epoch != s.epoch {
+		// A reply from a connection that is gone neither stores its listing nor
+		// removes what the current connection has already obtained.
+		s.cacheMu.Unlock()
+		return
+	}
+	if volatile {
+		delete(s.listings, id)
+		if at != "" {
+			s.forgetListingLocked(at)
+		}
+		s.cacheMu.Unlock()
+		return
+	}
+	for _, entry := range candidates {
+		if cur, exists := s.resolved[entry.name]; exists && cur.seq > sent.seq {
+			continue
+		}
+		s.resolved[entry.name] = retainedResult{
+			src:       backing{kind: sourceRemote, attr: entry.attr},
+			until:     until,
+			seq:       sent.seq,
+			parent:    id,
+			prefilled: true,
 		}
 	}
 	if cur, ok := s.listings[id]; !ok || cur.seq <= sent.seq {
@@ -631,12 +913,13 @@ func (s *mountState) close() error {
 	s.closed = true
 	objects := s.objects
 	s.objects = nil
+	trees := append([]*localTree(nil), s.trees...)
 	s.mu.Unlock()
 	var result error
 	for host := range objects {
 		result = errors.Join(result, host.close())
 	}
-	for _, tree := range s.trees {
+	for _, tree := range trees {
 		if tree.fd != nil {
 			result = errors.Join(result, tree.fd.Close())
 		}
@@ -680,6 +963,85 @@ func openLocalTree(prefix string, readOnly bool) *localTree {
 	}
 }
 
+// openLocalTreeRelative pins pinRoot and walks relative one component at a time
+// with O_NOFOLLOW. The first missing or non-directory component is where the
+// walk stops: the last directory opened stays pinned and the rest is kept in
+// relative, so a later mkdir creates exactly those components inside the
+// authorized tree. A symlink is never resolved into extra local authorization;
+// operations through it fail instead.
+func openLocalTreeRelative(pinRoot, relative, prefix string, readOnly bool) *localTree {
+	tree := &localTree{prefix: prefix, readOnly: readOnly}
+	dir, err := pinHostDirectoryPath(pinRoot)
+	if err != nil {
+		tree.err = err
+		return tree
+	}
+	if relative == "" || relative == "." {
+		tree.fd = dir
+		return tree
+	}
+	if path.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, "../") {
+		dir.Close()
+		tree.err = syscall.EPERM
+		return tree
+	}
+	parts := strings.Split(relative, "/")
+	for i := 0; i < len(parts); i++ {
+		if parts[i] == "" || parts[i] == "." {
+			continue
+		}
+		next, err := openHostDirectoryAt(dir, parts[i])
+		if err == nil {
+			dir.Close()
+			dir = next
+			continue
+		}
+		if errors.Is(err, syscall.ENOENT) {
+			tree.fd = dir
+			tree.relative = strings.Join(parts[i:], "/")
+			return tree
+		}
+		dir.Close()
+		tree.err = err
+		return tree
+	}
+	tree.fd = dir
+	return tree
+}
+
+// pinHostDirectoryPath opens an absolute directory by walking each component
+// from / with O_NOFOLLOW. It never resolves a symlink into authorization: a
+// symlink, file, or missing component is an error, and the caller gets no
+// descriptor it could use outside the path it named.
+func pinHostDirectoryPath(filename string) (*os.File, error) {
+	if !path.IsAbs(filename) {
+		return nil, syscall.EPERM
+	}
+	dir, err := openHostDirectory("/")
+	if err != nil {
+		return nil, err
+	}
+	if filename == "/" {
+		return dir, nil
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(filepath.Clean(filename), "/"), "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			dir.Close()
+			return nil, syscall.EPERM
+		}
+		next, err := openHostDirectoryAt(dir, part)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		dir = next
+	}
+	return dir, nil
+}
+
 func (t *localTree) parent(relative string) (*os.File, string, error) {
 	if t.err != nil {
 		return nil, "", t.err
@@ -716,6 +1078,61 @@ func (t *localTree) parent(relative string) (*os.File, string, error) {
 		parent = next
 	}
 	return parent, parts[len(parts)-1], nil
+}
+
+// ensureParent creates missing directory components along relative, except the
+// final component. It is used only by mutations: a lookup must not materialize
+// a declared local path, while an explicit mkdir/create must be able to reach a
+// dynamic root whose wildcard ancestors do not exist on this machine yet. Every
+// component is created or opened through a pinned directory descriptor with
+// O_NOFOLLOW, so a symlink never becomes local authorization.
+func (t *localTree) ensureParent(relative string) error {
+	if t.err != nil {
+		return t.err
+	}
+	if relative == "" || relative == "." {
+		return nil
+	}
+	if path.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, "../") {
+		return syscall.EPERM
+	}
+	fd, err := unix.FcntlInt(t.fd.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	parent := os.NewFile(uintptr(fd), t.prefix)
+	// parent is rebound as the walk descends, so the closure reads the field at
+	// return time. `defer parent.Close()` would have evaluated the receiver now
+	// and closed the first descriptor twice, leaking the last one until GC.
+	defer func() { _ = parent.Close() }()
+	parts := strings.Split(relative, "/")
+	for _, component := range parts[:len(parts)-1] {
+		if component == "" || component == "." {
+			continue
+		}
+		if component == ".." {
+			return syscall.EPERM
+		}
+		next, err := openHostDirectoryAt(parent, component)
+		if err == nil {
+			parent.Close()
+			parent = next
+			continue
+		}
+		if !errors.Is(err, syscall.ENOENT) {
+			return err
+		}
+		if err := unix.Mkdirat(int(parent.Fd()), component, 0o755); err != nil && !errors.Is(err, syscall.EEXIST) {
+			return err
+		}
+		next, err = openHostDirectoryAt(parent, component)
+		if err != nil {
+			return err
+		}
+		parent.Close()
+		parent = next
+	}
+	return nil
 }
 
 func (t *localTree) lookup(filename string) (*hostObject, error) {
@@ -791,6 +1208,9 @@ func sameIdentity(a, b proto.Attr) bool {
 func (t *localTree) create(relative string, flags, mode uint32, protected map[[2]uint64]bool) (*os.File, proto.Attr, error) {
 	if t.readOnly {
 		return nil, proto.Attr{}, syscall.EROFS
+	}
+	if err := t.ensureParent(relative); err != nil {
+		return nil, proto.Attr{}, err
 	}
 	parent, name, err := t.parent(relative)
 	if err != nil {

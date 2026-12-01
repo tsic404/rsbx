@@ -262,6 +262,7 @@ func assign(cfg *Config, table, key, raw string) error {
 			}
 			cfg.Sandbox.UnshareUser = v
 			return nil
+
 		case "remote", "root":
 			return fmt.Errorf("the daemon's filesystem is not a client setting: rsbxd serves its own filesystem, so paths are native paths on that machine")
 		}

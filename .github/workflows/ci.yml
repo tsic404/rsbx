@@ -543,6 +543,16 @@ jobs:
           docker rm -f "$cid" >/dev/null
           trap - EXIT
 
+          # The runtime-refresh negative control lives only in the test-hooks
+          # stage, so the release image never ships a binary that can skip a
+          # path's ownership. One carrier copies this next to the real client.
+          docker build -q --target testhooks -t rsbx-testhooks:ci .
+          cid=$(docker create rsbx-testhooks:ci)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "$cid:/out/rsbx-testhooks" dist/rsbx-testhooks
+          docker rm -f "$cid" >/dev/null
+          trap - EXIT
+
           rc=0
           # A carrier that wedges fails the job instead of holding it open;
           # the value is generous because one carrier seeds a 256 MiB file and

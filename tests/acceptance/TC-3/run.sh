@@ -54,7 +54,12 @@ TOOL_TREE=$ACC_LOCAL_DIR/tc3-tools
 ENV_ROOT=$ACC_WORK/workspaces
 CODEX_HOME=$ENV_ROOT/device/task/codex-home
 WORKDIR=$ENV_ROOT/device/task/workdir
-acc_exec "mkdir -p $TOOL_TREE $CODEX_HOME"
+# The agent's home does not exist when the session mounts. Multica's daemon
+# creates it on the client after the task arrives and before the agent starts;
+# the entry below plays that part with a local mkdir through the view, so the
+# directory appears after the mount and runtime refresh has to claim it. This is
+# the timing users reported.
+acc_exec "mkdir -p $TOOL_TREE $ENV_ROOT/device/task"
 docker exec --user 0 "$ACC_DAEMON" /bin/sh -c \
   "mkdir -p $WORKDIR $TOOL_TREE && chown 1000:1000 $WORKDIR"
 docker cp "$REAL_TOOLS/codex" "$ACC_CLIENT:$TOOL_TREE/codex" >/dev/null 2>&1 || {
@@ -65,18 +70,23 @@ docker exec "$ACC_CLIENT" chmod 755 "$TOOL_TREE/codex"
 docker exec "$ACC_DAEMON" chmod 755 "$TOOL_TREE/codex"
 
 cfg=$(READ_ONLY='["'"$TOOL_TREE"'"]' \
-  acc_config realagent "$(printf '["/bin/bash","%s/codex","%s/init.sh"]' "$TOOL_TREE" "$TOOL_TREE")" \
+  acc_config realagent "$(printf '["/bin/bash","/bin/mkdir","%s/codex","%s/init.sh"]' "$TOOL_TREE" "$TOOL_TREE")" \
     '["'"$ENV_ROOT"'/*/*/codex-home"]' /bin/bash)
 
 # Feed one JSON-RPC initialize request on stdin. The init script is a local
-# program that prints the line and keeps stdin open until Codex answers; this
-# avoids quoting the JSON through two nested shells.
+# program that prints the line and holds the pipe open for a bounded startup
+# window; this avoids quoting the JSON through two nested shells.
 INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"rsbx-acc","version":"1"},"clientCapabilities":{}}}'
+# Hold stdin open long enough for a cold Codex start. The request is already
+# buffered in the pipe; the hold only keeps the app-server from seeing EOF and
+# exiting before it has answered on a slow first start.
 acc_put "$TOOL_TREE/init.sh" "#!/bin/bash
 printf '%s\\n' '$INIT'
-sleep 4
+sleep 15
 " 755
-CODEX_CMD="$TOOL_TREE/init.sh | CODEX_HOME=$CODEX_HOME $TOOL_TREE/codex app-server"
+# mkdir runs as a local allowlisted program through the FUSE view, so the home
+# appears after the mount, as it does when Multica's daemon prepares the task.
+CODEX_CMD="/bin/mkdir -p $CODEX_HOME && $TOOL_TREE/init.sh | CODEX_HOME=$CODEX_HOME $TOOL_TREE/codex app-server"
 
 check_real_codex_start_and_state(){
   local out rc

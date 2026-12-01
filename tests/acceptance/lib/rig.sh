@@ -352,7 +352,7 @@ acc_init_names(){
 # acc_install_binaries: put the binaries under test on both sides. ACC_BIN is
 # the directory the build produced (default /tmp/tcbuild); without it the
 # images' own binaries are what runs, and the report says so.
-ACC_BINARIES=${ACC_BINARIES:-"rsbx rsbxd rsbx-stub rsbx-tramp rsbx-guard"}
+ACC_BINARIES=${ACC_BINARIES:-"rsbx rsbxd rsbx-stub rsbx-tramp rsbx-guard rsbx-testhooks"}
 
 # acc_copy_binaries CONTAINER — copy every binary under test that exists into
 # the container's /usr/local/bin. Succeeds only when at least one was copied,
@@ -374,7 +374,9 @@ acc_install_binaries(){
     acc_copy_binaries "$ACC_CLIENT" || return 1
     acc_copy_binaries "$ACC_DAEMON" || return 1
     installed=$ACC_BIN
-    acc_exec 'chmod 755 /usr/local/bin/rsbx /usr/local/bin/rsbxd /usr/local/bin/rsbx-stub /usr/local/bin/rsbx-tramp /usr/local/bin/rsbx-guard'
+    acc_exec 'for b in rsbx rsbxd rsbx-stub rsbx-tramp rsbx-guard rsbx-testhooks; do
+      [ -e "/usr/local/bin/$b" ] && chmod 755 "/usr/local/bin/$b"
+    done; true'
     # The daemon is already running the image's binary; restart it so the
     # binary under test is the one serving.
     docker restart "$ACC_DAEMON" >/dev/null

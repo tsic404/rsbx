@@ -17,6 +17,13 @@ RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/rsbx 
  && go build -trimpath -ldflags="-s -w" -o /out/rsbx-tramp ./cmd/rsbx-tramp \
  && go build -trimpath -ldflags="-s -w" -o /out/rsbx-guard ./cmd/rsbx-guard
 
+# ---- test hooks ------------------------------------------------------------
+# Acceptance carriers need one binary whose runtime-refresh negative control is
+# compiled in. It lives in its own stage and is never copied into the runtime
+# image, so a shipped client cannot be told to skip a path's ownership.
+FROM build AS testhooks
+RUN go build -tags rsbx_test_hooks -trimpath -ldflags="-s -w" -o /out/rsbx-testhooks ./cmd/rsbx
+
 # ---- test ----------------------------------------------------------------
 # The filesystem tests mount a real FUSE filesystem, so they need the fuse
 # helper at run time. Keeping this stage separate means the runtime image does
