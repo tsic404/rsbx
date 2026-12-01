@@ -30,6 +30,15 @@ const traceOptions = unix.PTRACE_O_TRACESYSGOOD | unix.PTRACE_O_TRACESECCOMP |
 
 var errTraceeExit = errors.New("tracee exited during exec interception")
 
+// traceeGone reports whether a ptrace request named a tracee that no longer
+// exists. A stopped task can still be destroyed out from under the tracer —
+// a fatal signal is delivered to a stopped task — and the wait report that
+// named it is then the last one the kernel sends for it. That is an exit, not
+// a supervisor failure: the request has no subject left to act on, so the
+// interception is abandoned and the session continues with the tasks that
+// remain.
+func traceeGone(err error) bool { return errors.Is(err, unix.ESRCH) }
+
 type traceTask struct {
 	pid            int
 	stopped        bool
@@ -337,11 +346,13 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 		default:
 		}
 		var s traceStop
+		recorded := false
 		if len(t.queue) != 0 {
 			s = t.queue[0]
 			t.queue = t.queue[1:]
 			if task := t.tasks[s.pid]; task != nil {
 				task.queued = false
+				recorded = true
 			} else {
 				continue
 			}
@@ -352,22 +363,15 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 			if s.pid == -1 {
 				continue
 			}
-			if err == unix.ECHILD {
+			if errors.Is(err, unix.ECHILD) {
 				return t.code, nil
 			}
 			if err != nil {
 				t.killAndReap()
-				return 126, err
-			}
-			if err := t.note(s); err != nil {
-				t.killAndReap()
-				return 126, err
+				return 126, fmt.Errorf("wait for tracee: %w", err)
 			}
 		}
-		if s.status.Exited() || s.status.Signaled() {
-			continue
-		}
-		if err := t.dispatch(s); err != nil {
+		if err := t.sessionReport(s, recorded); err != nil {
 			if errors.Is(err, errTraceeExit) {
 				if releaseErr := t.releaseFrozen(0); releaseErr != nil {
 					t.killAndReap()
@@ -379,6 +383,27 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 			return 126, err
 		}
 	}
+}
+
+// sessionReport consumes and dispatches one wait report in the main loop. A
+// report taken from the queue was recorded when it arrived; a fresh report is
+// recorded here. A report the kernel invalidated is consumed and dropped, never
+// dispatched: its registration is gone, and the session continues with the
+// tasks that remain.
+func (t *tracer) sessionReport(s traceStop, recorded bool) error {
+	if !recorded {
+		live, err := t.note(s)
+		if err != nil {
+			return err
+		}
+		if !live {
+			return nil
+		}
+	}
+	if s.status.Exited() || s.status.Signaled() {
+		return nil
+	}
+	return t.dispatch(s)
 }
 
 func seizeThread(pid int) error {
@@ -473,7 +498,13 @@ func (t *tracer) receive() (traceStop, error) {
 	}
 }
 
-func (t *tracer) note(s traceStop) error {
+// note records one wait report and reports whether it may still be dispatched.
+// A report the kernel invalidated answers false: the tracee it named vanished
+// while its clone event was being read, so the registration is dropped here and
+// no caller may touch the report afterwards. Exit reports answer true because
+// their callers skip them by status, and they are the only place the entry's
+// own status is recorded.
+func (t *tracer) note(s traceStop) (bool, error) {
 	if s.status.Exited() || s.status.Signaled() {
 		group := 0
 		if task := t.tasks[s.pid]; task != nil {
@@ -501,15 +532,21 @@ func (t *tracer) note(s traceStop) error {
 		}
 		if s.pid == t.entry && !t.entryExited {
 			t.entryExited, t.code = true, exitCode(s.status)
-			_ = unix.Kill(-1, unix.SIGTERM)
+			// The supervisor owns the session's PID namespace, so this reaches
+			// exactly the processes the session started. Any other process
+			// would signal unrelated ones, which is why the wind-down is tied
+			// to that role.
+			if os.Getpid() == 1 {
+				_ = unix.Kill(-1, unix.SIGTERM)
+			}
 			if t.deadline.IsZero() {
 				t.deadline = time.Now().Add(sessionGrace)
 			}
 		}
-		return nil
+		return true, nil
 	}
 	if !s.status.Stopped() {
-		return fmt.Errorf("unexpected wait status %#x", uint32(s.status))
+		return false, fmt.Errorf("unexpected wait status %#x", uint32(s.status))
 	}
 	task := t.tasks[s.pid]
 	if task == nil {
@@ -520,7 +557,7 @@ func (t *tracer) note(s traceStop) error {
 	if task.group == 0 {
 		group, err := threadGroupID(s.pid)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return false, err
 		}
 		task.group = group
 	}
@@ -528,7 +565,15 @@ func (t *tracer) note(s traceStop) error {
 	if cause == unix.PTRACE_EVENT_FORK || cause == unix.PTRACE_EVENT_VFORK || cause == unix.PTRACE_EVENT_CLONE {
 		child, err := unix.PtraceGetEventMsg(s.pid)
 		if err != nil {
-			return err
+			if traceeGone(err) {
+				// The reporting task is gone, so the event has no child to
+				// record and the report cannot be dispatched. Its own exit
+				// report was already handled (or follows through the same wait
+				// channel) and still sets the session status.
+				delete(t.tasks, s.pid)
+				return false, nil
+			}
+			return false, fmt.Errorf("read clone event message: %w", err)
 		}
 		if t.tasks[int(child)] == nil {
 			t.tasks[int(child)] = &traceTask{pid: int(child), newborn: true}
@@ -537,7 +582,7 @@ func (t *tracer) note(s traceStop) error {
 	if cause == unix.PTRACE_EVENT_VFORK_DONE {
 		task.vfork = false
 	}
-	return nil
+	return true, nil
 }
 
 func (t *tracer) enqueue(s traceStop) {
@@ -575,24 +620,47 @@ func (t *tracer) freezeAll(active int) error {
 		}
 		s, err := t.receive()
 		if err != nil {
+			if errors.Is(err, unix.ECHILD) {
+				// Every traced task is gone, so the interception has no
+				// subject left; the session ends with what the entry's exit
+				// report recorded.
+				return errTraceeExit
+			}
+			return fmt.Errorf("wait for frozen tracee: %w", err)
+		}
+		ended, err := t.frozenReport(active, s)
+		if err != nil {
 			return err
 		}
-		if err := t.note(s); err != nil {
-			return err
-		}
-		if s.pid == active && (s.status.Exited() || s.status.Signaled()) {
+		if ended {
 			return errTraceeExit
 		}
-		if !s.status.Stopped() {
-			continue
-		}
-		task := t.tasks[s.pid]
-		if task.interrupt && s.status.TrapCause() == unix.PTRACE_EVENT_STOP && s.status.StopSignal() == unix.SIGTRAP {
-			task.synthetic = true
-		} else {
-			t.enqueue(s)
-		}
 	}
+}
+
+// frozenReport consumes one report received while the bootstrap freezes
+// descendants and reports whether the active tracee's own exit ended the frozen
+// session. A report the kernel invalidated is consumed and dropped: the freeze
+// continues with the registrations that remain instead of acting on a task that
+// no longer exists.
+func (t *tracer) frozenReport(active int, s traceStop) (bool, error) {
+	live, err := t.note(s)
+	if err != nil {
+		return false, err
+	}
+	if s.pid == active && (s.status.Exited() || s.status.Signaled()) {
+		return true, nil
+	}
+	if !live || !s.status.Stopped() {
+		return false, nil
+	}
+	task := t.tasks[s.pid]
+	if task.interrupt && s.status.TrapCause() == unix.PTRACE_EVENT_STOP && s.status.StopSignal() == unix.SIGTRAP {
+		task.synthetic = true
+	} else {
+		t.enqueue(s)
+	}
+	return false, nil
 }
 
 func (t *tracer) resume(pid int, sig int) error {
@@ -784,12 +852,18 @@ func (t *tracer) injectedStop(pid int, want uint8, nr uint64, execEvent bool) (t
 	for {
 		s, err := t.receive()
 		if err != nil {
-			return s, traceSyscallInfo{}, err
+			if errors.Is(err, unix.ECHILD) {
+				return s, traceSyscallInfo{}, errTraceeExit
+			}
+			return s, traceSyscallInfo{}, fmt.Errorf("wait for injected syscall: %w", err)
 		}
 		if s.status.Stopped() && s.status.TrapCause() == unix.PTRACE_EVENT_EXEC {
 			old, err := unix.PtraceGetEventMsg(s.pid)
 			if err != nil {
-				return s, traceSyscallInfo{}, err
+				if traceeGone(err) {
+					return s, traceSyscallInfo{}, errTraceeExit
+				}
+				return s, traceSyscallInfo{}, fmt.Errorf("read exec event message: %w", err)
 			}
 			// Exec replaced this thread's image. Match it to the injection by
 			// thread group, not by TID: a de-threaded caller is reported under
@@ -802,14 +876,27 @@ func (t *tracer) injectedStop(pid int, want uint8, nr uint64, execEvent bool) (t
 				if err := t.commitThreadGroup(pid, s.pid); err != nil {
 					return s, traceSyscallInfo{}, err
 				}
-				if err := t.note(s); err != nil {
+				live, err := t.note(s)
+				if err != nil {
 					return s, traceSyscallInfo{}, err
+				}
+				if !live {
+					return s, traceSyscallInfo{}, errTraceeExit
 				}
 				return s, traceSyscallInfo{}, nil
 			}
 		}
-		if err := t.note(s); err != nil {
+		live, err := t.note(s)
+		if err != nil {
 			return s, traceSyscallInfo{}, err
+		}
+		if !live {
+			// The injected tracee's registration is gone, so the call it was
+			// running cannot be observed any more.
+			if s.pid == pid {
+				return s, traceSyscallInfo{}, errTraceeExit
+			}
+			continue
 		}
 		if s.pid != pid {
 			if s.status.Stopped() {
@@ -835,7 +922,10 @@ func (t *tracer) injectedStop(pid int, want uint8, nr uint64, execEvent bool) (t
 				return s, info, nil
 			}
 			if err := unix.PtraceSyscall(pid, 0); err != nil {
-				return s, info, err
+				if traceeGone(err) {
+					return s, traceSyscallInfo{}, errTraceeExit
+				}
+				return s, info, fmt.Errorf("resume injected syscall %d: %w", nr, err)
 			}
 			t.tasks[pid].stopped = false
 			continue
@@ -860,7 +950,10 @@ func (t *tracer) injectedStop(pid int, want uint8, nr uint64, execEvent bool) (t
 			sig = 0
 		}
 		if err := unix.PtraceSyscall(pid, int(sig)); err != nil {
-			return s, traceSyscallInfo{}, err
+			if traceeGone(err) {
+				return s, traceSyscallInfo{}, errTraceeExit
+			}
+			return s, traceSyscallInfo{}, fmt.Errorf("resume interrupted injected syscall %d: %w", nr, err)
 		}
 		t.tasks[pid].stopped = false
 	}
@@ -897,10 +990,16 @@ func (t *tracer) injectedCall(pid int, original traceRegs, nr uint64, args [6]ui
 		err = replayCall(pid, original, nr, args)
 	}
 	if err != nil {
-		return 0, err
+		if traceeGone(err) {
+			return 0, errTraceeExit
+		}
+		return 0, fmt.Errorf("install injected syscall %d: %w", nr, err)
 	}
 	if err := unix.PtraceSyscall(pid, 0); err != nil {
-		return 0, err
+		if traceeGone(err) {
+			return 0, errTraceeExit
+		}
+		return 0, fmt.Errorf("start injected syscall %d: %w", nr, err)
 	}
 	t.tasks[pid].stopped = false
 	_, info, err := t.injectedStop(pid, unix.PTRACE_SYSCALL_INFO_EXIT, nr, false)
@@ -933,7 +1032,10 @@ func (t *tracer) returnExecError(pid int, original traceRegs, errno unix.Errno, 
 		}
 	}
 	if err := restoreResult(pid, original, -int64(errno)); err != nil {
-		return err
+		if traceeGone(err) {
+			return errTraceeExit
+		}
+		return fmt.Errorf("store exec error result: %w", err)
 	}
 	if err := t.resume(pid, 0); err != nil {
 		return err
@@ -977,7 +1079,10 @@ func (t *tracer) intercept(pid int, info traceSyscallInfo) error {
 	}
 	original, err := readTraceRegs(pid)
 	if err != nil {
-		return err
+		if traceeGone(err) {
+			return errTraceeExit
+		}
+		return fmt.Errorf("read exec syscall registers: %w", err)
 	}
 	ip := original.ip()
 	if ip < uint64(len(traceSyscallInstruction)) {
@@ -1161,11 +1266,17 @@ func (t *tracer) intercept(pid int, info traceSyscallInfo) error {
 	t.decisions[group] = execDecision{expected: expected, script: script, argv: in.argv, env: in.env, remote: remote}
 	if err := replayCall(pid, original, execNr, execArgs); err != nil {
 		delete(t.decisions, group)
-		return err
+		if traceeGone(err) {
+			return errTraceeExit
+		}
+		return fmt.Errorf("replay approved exec: %w", err)
 	}
 	if err := unix.PtraceSyscall(pid, 0); err != nil {
 		delete(t.decisions, group)
-		return err
+		if traceeGone(err) {
+			return errTraceeExit
+		}
+		return fmt.Errorf("resume approved exec: %w", err)
 	}
 	t.tasks[pid].stopped = false
 	s, exit, err := t.injectedStop(pid, unix.PTRACE_SYSCALL_INFO_EXIT, execNr, true)

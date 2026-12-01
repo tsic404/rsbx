@@ -81,6 +81,26 @@ func (h *hostObject) close() error {
 	return result
 }
 
+// fileModeFromUnix converts a kernel mode word to the FileMode that os.Chmod
+// expects. The two encodings differ: a mode word keeps setuid (0o4000), setgid
+// (0o2000) and sticky (0o1000) inside the number, while os.FileMode keeps them
+// as flags above the permission bits. Handing a word straight to os.FileMode
+// drops every special bit, and handing a FileMode to a kernel mode_t turns its
+// flags into unrelated permission bits.
+func fileModeFromUnix(word uint32) os.FileMode {
+	m := os.FileMode(word & 0o777)
+	if word&unix.S_ISUID != 0 {
+		m |= os.ModeSetuid
+	}
+	if word&unix.S_ISGID != 0 {
+		m |= os.ModeSetgid
+	}
+	if word&unix.S_ISVTX != 0 {
+		m |= os.ModeSticky
+	}
+	return m
+}
+
 func hostAttr(fi os.FileInfo) proto.Attr {
 	a := proto.Attr{Mode: proto.SIFREG | uint32(fi.Mode().Perm()), Size: uint64(fi.Size()), Mtime: fi.ModTime().Unix(), MtimeNsec: uint32(fi.ModTime().Nanosecond())}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {

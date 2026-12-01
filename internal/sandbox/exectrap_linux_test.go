@@ -169,3 +169,97 @@ func TestEntryBootstrapExecNeedsEntryGroupAndNoDecision(t *testing.T) {
 		t.Fatal("exec with a recorded decision accepted as the bootstrap exec")
 	}
 }
+
+// deadTraceePID lies outside the kernel's PID range, so a ptrace request that
+// names it answers ESRCH — the same answer a tracee destroyed between its wait
+// report and PTRACE_GETEVENTMSG produces.
+const deadTraceePID = 1 << 22
+
+func ptraceEventStop(cause int) unix.WaitStatus {
+	return unix.WaitStatus(0x7f | (int(unix.SIGTRAP) << 8) | (cause << 16))
+}
+
+func exitReport(code int) unix.WaitStatus { return unix.WaitStatus(code << 8) }
+
+func reportTracer(entry int) *tracer {
+	return &tracer{
+		tasks:         map[int]*traceTask{},
+		permits:       map[int]scriptPermit{},
+		decisions:     map[int]execDecision{},
+		server:        &gatewayServer{requests: map[int][]byte{}},
+		reverseGroups: map[int]bool{},
+		reverseStatus: map[int]chan int{},
+		entry:         entry,
+	}
+}
+
+// A wait report whose tracee was destroyed while its clone event was being read
+// ends only that tracee's bookkeeping. The freeze loop used to dereference the
+// registration note had just dropped and aborted the session with a panic
+// instead of continuing with the tasks that remain.
+func TestInvalidatedReportKeepsFrozenSession(t *testing.T) {
+	const active = 4242
+	tr := reportTracer(active)
+	tr.tasks[deadTraceePID] = &traceTask{pid: deadTraceePID, group: deadTraceePID}
+
+	ended, err := tr.frozenReport(active, traceStop{pid: deadTraceePID, status: ptraceEventStop(unix.PTRACE_EVENT_VFORK)})
+	if err != nil {
+		t.Fatalf("invalidated report ended the freeze with an error: %v", err)
+	}
+	if ended {
+		t.Fatal("invalidated report ended the frozen session")
+	}
+	if _, ok := tr.tasks[deadTraceePID]; ok {
+		t.Fatal("invalidated report kept a registration that no longer exists")
+	}
+	if len(tr.queue) != 0 {
+		t.Fatalf("invalidated report was queued for dispatch: %v", tr.queue)
+	}
+	if tr.code != 0 || tr.entryExited {
+		t.Fatalf("invalidated report changed the entry status: code=%d exited=%v", tr.code, tr.entryExited)
+	}
+
+	// The freeze keeps serving the session: the entry's own exit report still
+	// ends it, with the entry's status.
+	ended, err = tr.frozenReport(active, traceStop{pid: active, status: exitReport(17)})
+	if err != nil {
+		t.Fatalf("freeze after an invalidated report: %v", err)
+	}
+	if !ended {
+		t.Fatal("the entry's own exit report did not end the frozen session")
+	}
+	if tr.code != 17 || !tr.entryExited {
+		t.Fatalf("entry status after the invalidated report = %d (exited %v), want 17", tr.code, tr.entryExited)
+	}
+}
+
+// The main loop has the same contract: an invalidated report is consumed and
+// dropped, dispatch is never handed a task that no longer exists, and the
+// session's status still comes from the entry.
+func TestInvalidatedReportKeepsSessionDispatch(t *testing.T) {
+	const entry = 4242
+	tr := reportTracer(entry)
+	tr.tasks[deadTraceePID] = &traceTask{pid: deadTraceePID, group: deadTraceePID}
+	tr.code, tr.entryExited = 9, true // the entry's own status was recorded earlier
+
+	if err := tr.sessionReport(traceStop{pid: deadTraceePID, status: ptraceEventStop(unix.PTRACE_EVENT_VFORK)}, false); err != nil {
+		t.Fatalf("invalidated report ended the session: %v", err)
+	}
+	if _, ok := tr.tasks[deadTraceePID]; ok {
+		t.Fatal("invalidated report kept a registration that no longer exists")
+	}
+	if tr.code != 9 {
+		t.Fatalf("invalidated report changed the entry status to %d, want 9", tr.code)
+	}
+
+	// Dispatch still serves live reports: a vfork-done report reaches the
+	// handler and clears its flag instead of dereferencing a missing task.
+	const live = 5150
+	tr.tasks[live] = &traceTask{pid: live, group: live, vfork: true}
+	if err := tr.sessionReport(traceStop{pid: live, status: ptraceEventStop(unix.PTRACE_EVENT_VFORK_DONE)}, false); err != nil {
+		t.Fatalf("dispatch after an invalidated report: %v", err)
+	}
+	if task := tr.tasks[live]; task == nil || task.stopped || task.vfork {
+		t.Fatalf("live report was not dispatched: %+v", task)
+	}
+}

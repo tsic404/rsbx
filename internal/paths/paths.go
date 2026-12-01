@@ -24,6 +24,13 @@ type Rule struct {
 	Prefix string
 	// ReadOnly marks a tree that must not be modified by the sandbox.
 	ReadOnly bool
+	// FromGlob records that this prefix was produced by expanding a glob
+	// rather than named literally in the configuration. The two are not
+	// interchangeable: a literal entry names the directory it was validated
+	// against and keeps serving that inode, while a glob-selected tree may be
+	// deleted and recreated by name during the session. A prefix named both
+	// ways keeps the literal semantics (see mergeRule).
+	FromGlob bool
 }
 
 // Pattern is one configured glob, kept after expansion so a reader can decide
@@ -59,10 +66,10 @@ type Set struct {
 func New(patterns []string, readOnly bool) (*Set, error) {
 	var rules []Rule
 	var globs []Pattern
-	add := func(p string) {
+	add := func(p string, fromGlob bool) {
 		p = strings.TrimSuffix(p, "/")
 		if p != "" {
-			rules = append(rules, Rule{Prefix: p, ReadOnly: readOnly})
+			rules = append(rules, Rule{Prefix: p, ReadOnly: readOnly, FromGlob: fromGlob})
 		}
 	}
 	for _, pat := range patterns {
@@ -74,7 +81,7 @@ func New(patterns []string, readOnly bool) (*Set, error) {
 			return nil, fmt.Errorf("path %q is not absolute", pat)
 		}
 		if !strings.ContainsAny(pat, "*?[") {
-			add(filepath.Clean(pat))
+			add(filepath.Clean(pat), false)
 			continue
 		}
 		glob := filepath.Clean(strings.TrimSuffix(pat, "/"))
@@ -89,7 +96,7 @@ func New(patterns []string, readOnly bool) (*Set, error) {
 			return nil, fmt.Errorf("bad pattern %q: %w", pat, err)
 		}
 		for _, m := range matches {
-			add(filepath.Clean(m))
+			add(filepath.Clean(m), true)
 		}
 	}
 	sortRules(rules)
@@ -377,6 +384,23 @@ func (s *Set) Roots() []string {
 	out := make([]string, 0, len(s.rules))
 	for _, r := range s.rules {
 		out = append(out, r.Prefix)
+	}
+	return out
+}
+
+// GlobRoots returns the prefixes a glob selected and no literal entry also
+// names. Those trees follow their name: the session may delete the directory
+// and create it again, and the new inode is what the rule covers. Anything
+// else was named literally and keeps the inode it was validated against.
+func (s *Set) GlobRoots() []string {
+	if s == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range s.rules {
+		if r.FromGlob {
+			out = append(out, r.Prefix)
+		}
 	}
 	return out
 }

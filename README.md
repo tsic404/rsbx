@@ -303,6 +303,26 @@ daemon, and no failed remote read is answered from a local copy.
 exists in the daemon's tree. A missing start directory fails the session
 explicitly; rsbx never substitutes another directory.
 
+`tests/acceptance/TC-codex-home-local-delete-semantics/run.sh` covers what
+happens when a dynamic local tree moves during a mount. The tree stays local
+for the rest of the mount even when one side deletes it: a removed root is
+ENOENT rather than a stat of the dead inode, the daemon's same-named copy
+never becomes visible while the rule matches, and `mkdir` recreates the root
+with the requested mode. `unlink` of the root is `EISDIR`, `rmdir` is
+`ENOTEMPTY` unless empty, `rename` of the root is `EXDEV`, and the tree's
+structural ancestors are read-only (`EROFS`). Directory listings follow the
+same ownership before a lookup installs the tree: a locally missing name the
+glob declares is not listed from the daemon and is not prefilled from a
+listing, while a local entry shows its current mode.
+
+The carrier runs each case with the root created before the session was
+allocated (an allocation-time glob expansion), created after the mount and
+before the first lookup, and created by the first `mkdir`; a fourth state has
+no local root at all. `mkdir -m 0300` is exercised with `CAP_DAC_OVERRIDE` and
+`CAP_DAC_READ_SEARCH` removed, so creating a directory the worker cannot open
+read-only must still succeed. The local-missing case repeats with runtime
+refresh compiled out, where the same path must resolve on the daemon.
+
 ### What is verified, and where
 
 `testdata/mixed/lab.sh` and `stress.sh` drive shell stand-ins, not real CLIs.

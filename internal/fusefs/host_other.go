@@ -120,7 +120,14 @@ func chmodHost(h *hostObject, mode uint32) error {
 	if h.file == nil {
 		return syscall.EBADF
 	}
-	return h.file.Chmod(os.FileMode(mode & 0o7777))
+	return h.file.Chmod(fileModeFromUnix(mode))
+}
+
+// chmodDescriptor changes the mode of the inode f already names. The
+// development host has no descriptor-relative chmod, so it uses the file it
+// holds; it never re-resolves a pathname.
+func chmodDescriptor(f *os.File, mode uint32) error {
+	return f.Chmod(fileModeFromUnix(mode))
 }
 
 func chownHost(h *hostObject, uid, gid int) error {

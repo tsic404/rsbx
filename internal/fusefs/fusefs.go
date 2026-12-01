@@ -63,6 +63,11 @@ type Layout struct {
 	Remote Remote
 	// Local contains explicit writable or read-only host configuration trees.
 	Local LocalPaths
+	// GlobRoots names the local prefixes a configured glob selected rather
+	// than a literal entry. Only these may be addressed by name after the
+	// session starts; a literal root keeps the inode it was validated against
+	// even when a glob also covers it.
+	GlobRoots []string
 	// DynamicLocal are glob patterns that may match a directory created after
 	// the mount exists. They are evaluated against the written path only; a
 	// match makes that directory a local tree, the same as if it had existed
@@ -532,7 +537,6 @@ type handle struct {
 	// O_APPEND and a positioned write is sent with Offset -1.
 	appendOnly bool
 	readOnly   bool
-	overlay    []proto.DirEntry
 	listed     bool
 	// phantom marks a handle for a sandbox-reserved bind target: the launcher
 	// mounts a real file there, so the daemon is never consulted.
@@ -593,7 +597,6 @@ func (n *Node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 		}
 	}
 	h.dir, h.path, h.lay, h.state = true, p, n.lay, n.state
-	h.overlay = n.state.overlay(p)
 	return h, 0, 0
 }
 
@@ -653,12 +656,25 @@ func (h *handle) loadEntries() syscall.Errno {
 			h.state.retainListing(id, resp.DirPath, entries, resp.Volatile, sent)
 		}
 	}
-	if len(h.overlay) != 0 {
-		positions := make(map[string]int, len(entries)+len(h.overlay))
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name)
+	}
+	view := h.state.overlayView(h.path, names)
+	if len(view.shadow) != 0 || len(view.entries) != 0 {
+		kept := entries[:0]
+		for _, entry := range entries {
+			if view.shadow[entry.Name] {
+				continue
+			}
+			kept = append(kept, entry)
+		}
+		entries = kept
+		positions := make(map[string]int, len(entries)+len(view.entries))
 		for i, entry := range entries {
 			positions[entry.Name] = i
 		}
-		for _, entry := range h.overlay {
+		for _, entry := range view.entries {
 			if i, exists := positions[entry.Name]; exists {
 				entries[i] = entry
 			} else {
@@ -1424,7 +1440,15 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 			return nil, errnoFromErr(err)
 		}
 		defer parent.Close()
-		if err := unix.Mkdirat(int(parent.Fd()), child, mode); err != nil {
+		// The kernel already applied the caller's umask to the mode it sent here
+		// (this mount does not request FUSE_DONT_MASK), so the worker's own
+		// umask must not mask it a second time: the caller's bits cannot be
+		// restored afterwards, because a chmod by a worker outside the new
+		// directory's group and without CAP_FSETID clears the setgid bit the
+		// kernel inherited from a shared parent (chmod(2)). mkdirExact creates
+		// with a single mask so both the requested mode and the inheritance
+		// survive; nothing is written over the result.
+		if err := mkdirExact(parent, child, mode); err != nil {
 			return nil, errnoFromErr(err)
 		}
 		host, err := r.tree.lookup(p)
@@ -1623,6 +1647,15 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		return syscall.EPERM
 	}
 	to := path.Join(target.currentPath(), newName)
+	// Both sides are mutations of their own name: a path the configuration
+	// declares local must be installed before the routes are compared, or an
+	// uninstalled source or target would reach the daemon.
+	if errno := n.refreshDynamicErrno(from); errno != 0 {
+		return errno
+	}
+	if errno := n.refreshDynamicErrno(to); errno != 0 {
+		return errno
+	}
 	oldRoute, newRoute := n.state.route(from), n.state.route(to)
 	if oldRoute.kind != newRoute.kind || oldRoute.kind != sourceRemote && oldRoute.tree != newRoute.tree {
 		return syscall.EXDEV
