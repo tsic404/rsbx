@@ -89,7 +89,35 @@ func chmodHost(h *hostObject, mode uint32) error {
 	if h.file == nil {
 		return syscall.EBADF
 	}
-	return os.Chmod(hostDescriptorPath(h.file), os.FileMode(mode&0o7777))
+	return chmodDescriptor(h.file, mode)
+}
+
+// chmodDescriptorFallback is the path taken when fchmodat2 is unavailable
+// (kernels before 6.6 report ENOSYS/EOPNOTSUPP). It is a separate function so
+// it can be exercised on a host that does have fchmodat2: the fallback is the
+// one that has to translate the mode word by hand.
+func chmodDescriptorFallback(f *os.File, mode uint32) error {
+	return os.Chmod(hostDescriptorPath(f), fileModeFromUnix(mode))
+}
+
+// chmodDescriptor changes the mode of the inode fd already names. The
+// /proc/self/fd path is a metadata pin: the kernel resolves it to the open
+// file, not to whatever the original path now names, so a rename or a symlink
+// substituted after validation cannot redirect the change. AT_EMPTY_PATH makes
+// the same statement on the descriptor itself.
+//
+// mode is a kernel mode word, so special bits survive here.
+func chmodDescriptor(f *os.File, mode uint32) error {
+	err := unix.Fchmodat(int(f.Fd()), "", mode&0o7777, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW)
+	if err != unix.ENOSYS && err != unix.EOPNOTSUPP {
+		return err
+	}
+	// fchmodat2 is missing on kernels before 6.6. The procfs entry is still a
+	// descriptor reference, so it applies to the pinned inode and never
+	// re-resolves the name. os.Chmod takes a FileMode, where the special bits
+	// are flags rather than part of the permission word, so the word has to be
+	// translated or setgid would be dropped on exactly this path.
+	return chmodDescriptorFallback(f, mode)
 }
 
 func chownHost(h *hostObject, uid, gid int) error {

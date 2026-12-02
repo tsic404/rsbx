@@ -15,7 +15,7 @@ func (s *Set) With(other *Set) *Set {
 	order := make([]string, 0, len(s.rules)+len(other.rules))
 	add := func(rule Rule) {
 		if existing, ok := byPrefix[rule.Prefix]; ok {
-			existing.ReadOnly = existing.ReadOnly || rule.ReadOnly
+			existing = mergeRule(existing, rule)
 			byPrefix[rule.Prefix] = existing
 			return
 		}
@@ -34,4 +34,18 @@ func (s *Set) With(other *Set) *Set {
 	}
 	sortRules(out)
 	return &Set{rules: out, patterns: mergePatterns(s.patterns, other.patterns)}
+}
+
+// mergeRule folds two declarations of the same prefix. Read-only wins, so a
+// tree declared read-only anywhere cannot become writable. A literal entry
+// also wins over a glob that happened to select the same prefix: the literal
+// entry was validated against a specific directory, and keeping that inode is
+// the promise this configuration makes. Only a prefix that every declaration
+// produced by glob expansion is treated as a dynamic root.
+func mergeRule(a, b Rule) Rule {
+	return Rule{
+		Prefix:   a.Prefix,
+		ReadOnly: a.ReadOnly || b.ReadOnly,
+		FromGlob: a.FromGlob && b.FromGlob,
+	}
 }

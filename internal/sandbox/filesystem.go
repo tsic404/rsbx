@@ -43,6 +43,11 @@ type filesystemSpec struct {
 	// killed and never runs its own cleanup.
 	Resources    []sessionResource `json:"resources"`
 	RuntimePaths []string          `json:"runtime_paths"`
+	// GlobRoots names the frozen local prefixes a glob selected. The worker
+	// must open those from the pattern's anchor; every other prefix was named
+	// literally and keeps the inode validated at allocation, even when the
+	// same glob also covers it.
+	GlobRoots []string `json:"glob_roots,omitempty"`
 	// DynamicLocal carries the configured glob rules that may match a tree
 	// created after the mount exists. Expanded roots in Config.Local cover what
 	// existed at session start; these patterns cover what appears later.
@@ -385,6 +390,7 @@ func runFilesystem(fd int) int {
 	layout := plan.Layout()
 	layout.ExecPaths = spec.Config.Local.Allow
 	layout.RuntimePaths = spec.RuntimePaths
+	layout.GlobRoots = spec.GlobRoots
 	for _, pat := range spec.DynamicLocal {
 		layout.DynamicLocal = append(layout.DynamicLocal, fusefs.DynamicPattern{Glob: pat.Glob, Anchor: pat.Anchor, AnchorResolved: pat.AnchorResolved, ReadOnly: pat.ReadOnly})
 	}
@@ -608,6 +614,7 @@ func (p *Plan) startFilesystem(ctx context.Context) error {
 		RuntimePaths: p.Exec.RuntimePaths(),
 	}
 	spec.DynamicLocal = p.dynamicLocalSpecs()
+	spec.GlobRoots = p.Local.GlobRoots()
 	spec.DisableDynamicRefresh = testDisableDynamicRefresh()
 	// Pin this session's allocated directories so the worker can release
 	// them itself when the controller is killed before its own cleanup.

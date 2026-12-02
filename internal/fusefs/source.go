@@ -79,6 +79,15 @@ type mountState struct {
 	err         error
 	dynamic     []DynamicPattern
 	noRefresh   bool
+	// globRoots is the set of prefixes the configuration produced by glob
+	// expansion. It is the only source of "this root follows its name": a
+	// prefix a literal entry names keeps its pinned inode even when a pattern
+	// also matches it.
+	globRoots map[string]bool
+	// exactRoots are the remaining configured prefixes. They pin the inode
+	// they were validated against and never become dynamic through a glob that
+	// happens to cover them.
+	exactRoots map[string]bool
 
 	// retained holds results the view may answer without the daemon: one entry
 	// per sandbox path, and one listing per enumerated directory. Both are read
@@ -148,6 +157,14 @@ func newMountState(l *Layout) *mountState {
 		dirIDs:   map[string]dirFact{},
 	}
 	s.dynamic = append([]DynamicPattern(nil), l.DynamicLocal...)
+	if len(l.GlobRoots) != 0 {
+		s.globRoots = make(map[string]bool, len(l.GlobRoots))
+		for _, root := range l.GlobRoots {
+			if path.IsAbs(root) {
+				s.globRoots[path.Clean(root)] = true
+			}
+		}
+	}
 	s.noRefresh = l.DisableDynamicRefresh
 	if l.Local != nil {
 		for _, prefix := range l.Local.Roots() {
@@ -156,8 +173,30 @@ func newMountState(l *Layout) *mountState {
 				continue
 			}
 			prefix = path.Clean(prefix)
+			if !s.globRoots[prefix] {
+				if s.exactRoots == nil {
+					s.exactRoots = map[string]bool{}
+				}
+				s.exactRoots[prefix] = true
+			}
 			readOnly := !l.Local.Writable(prefix)
-			tree := openLocalTree(prefix, readOnly)
+			// An exact configuration entry keeps the inode it was validated
+			// against: a path replaced after the mount must not redirect the
+			// tree. A prefix a glob selected is installed from the pattern's
+			// validated anchor instead, because the rule, not the inode it
+			// happened to name at allocation, grants it; that root may be
+			// deleted and recreated during the same mount.
+			//
+			// Whether a root is exact cannot be inferred from the glob rules
+			// alone: a literal entry may also be covered by a glob, and it must
+			// keep the literal semantics. The caller passes which prefixes came
+			// from expansion.
+			var tree *localTree
+			if anchor, anchorResolved, ok := s.globAnchorFor(prefix); ok {
+				tree = openDynamicTree(prefix, anchor, anchorResolved, readOnly)
+			} else {
+				tree = openLocalTree(prefix, readOnly)
+			}
 			s.trees = append(s.trees, tree)
 			s.setError(tree.err)
 			s.addAncestors(prefix)
@@ -269,23 +308,34 @@ func (s *mountState) hasTree(prefix string) bool {
 // holds the tree through route() must never observe it being rewritten. A
 // failed open is not registered either, so a later lookup re-evaluates the
 // rule instead of remembering a transient failure.
-func (s *mountState) installTree(prefix, anchor, anchorResolved string, readOnly bool) error {
+
+// openDynamicTree opens a tree a glob selected, pinning from the pattern's
+// validated anchor and walking to the root one component at a time. The root
+// itself stays a name in relative: deleting it makes a lookup ENOENT instead of
+// answering from the deleted inode, rmdir removes the name, and an explicit
+// mkdir can rebuild it. A root that existed when the session was allocated and
+// one installed later take this same path, so both behave the same.
+//
+// installTree keeps this as the single opener: allocation-time expansion and
+// runtime refresh must not diverge on how much authorization the anchor grants
+// or on whether a symlink may redirect it.
+func openDynamicTree(prefix, anchor, anchorResolved string, readOnly bool) *localTree {
 	if !path.IsAbs(prefix) {
-		return fmt.Errorf("local tree %q is not absolute", prefix)
+		return &localTree{prefix: prefix, readOnly: readOnly, err: fmt.Errorf("local tree %q is not absolute", prefix)}
 	}
 	prefix = path.Clean(prefix)
+	tree := &localTree{prefix: prefix, readOnly: readOnly}
 	if !path.IsAbs(anchor) {
-		return fmt.Errorf("local tree %q has no absolute anchor", prefix)
+		tree.err = fmt.Errorf("local tree %q has no absolute anchor", prefix)
+		return tree
 	}
 	anchor = path.Clean(anchor)
-	if s.hasTree(prefix) {
-		return nil
-	}
 	pinRoot := anchor
 	pinFromResolved := false
 	if anchorResolved != "" {
 		if !path.IsAbs(anchorResolved) {
-			return fmt.Errorf("local tree %q has no absolute resolved anchor", prefix)
+			tree.err = fmt.Errorf("local tree %q has no absolute resolved anchor", prefix)
+			return tree
 		}
 		pinRoot = path.Clean(anchorResolved)
 		pinFromResolved = true
@@ -298,22 +348,29 @@ func (s *mountState) installTree(prefix, anchor, anchorResolved string, readOnly
 		realAnchor, anchorTail, err = pinAnchor(pinRoot)
 	}
 	if err != nil {
-		return fmt.Errorf("local tree %q: resolve anchor %s: %w", prefix, anchor, err)
+		tree.err = fmt.Errorf("local tree %q: resolve anchor %s: %w", prefix, anchor, err)
+		return tree
 	}
 	relative, err := filepath.Rel(anchor, prefix)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, "../") {
 		if err == nil {
 			err = syscall.EPERM
 		}
-		return fmt.Errorf("local tree %q is outside its anchor %s: %w", prefix, anchor, err)
+		tree.err = fmt.Errorf("local tree %q is outside its anchor %s: %w", prefix, anchor, err)
+		return tree
 	}
 	if relative != "." && relative != "" {
 		anchorTail = path.Join(anchorTail, relative)
 	}
-	tree := openLocalTreeRelative(realAnchor, anchorTail, prefix, readOnly)
+	return openLocalTreeRelative(realAnchor, anchorTail, prefix, readOnly)
+}
+
+func (s *mountState) installTree(prefix, anchor, anchorResolved string, readOnly bool) error {
+	tree := openDynamicTree(prefix, anchor, anchorResolved, readOnly)
 	if tree.err != nil {
 		return tree.err
 	}
+	prefix = tree.prefix
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -427,6 +484,41 @@ func (s *mountState) dynamicTreeFor(p string) (prefix, anchor, anchorResolved st
 	}
 }
 
+// isDynamicRoot reports whether p is a name a configured glob selects and no
+// literal entry declares. Only such a name follows its directory entry: it can
+// be deleted and created again during the session, and the new inode is what
+// the rule covers.
+//
+// A name a literal entry also declares is not dynamic, even when a pattern
+// matches it: the literal entry was validated against one directory and keeps
+// serving that inode. That case cannot be decided from the pattern alone, which
+// is why exactRoots is passed in rather than inferred here.
+func (s *mountState) isDynamicRoot(p string) bool {
+	p = path.Clean(p)
+	if s.exactRoots[p] {
+		return false
+	}
+	match, _, _, _, ok := s.dynamicTreeFor(p)
+	return ok && match == p
+}
+
+// globAnchorFor returns the validated boundary of the pattern that selected
+// prefix. It is consulted only for a prefix in globRoots, so a literal entry
+// that a pattern also matches never loses its pinned inode.
+func (s *mountState) globAnchorFor(prefix string) (anchor, anchorResolved string, ok bool) {
+	if !s.isDynamicRoot(prefix) {
+		return "", "", false
+	}
+	match, anchor, anchorResolved, _, ok := s.dynamicTreeFor(prefix)
+	if !ok || match != prefix {
+		// The pattern's nearest matching ancestor is this very root, so the
+		// pattern must match it exactly; anything else is a programming error
+		// rather than a reason to pick a different boundary.
+		return "", "", false
+	}
+	return anchor, anchorResolved, true
+}
+
 func patternAnchor(glob string) string {
 	i := strings.IndexAny(glob, "*?[")
 	if i < 0 {
@@ -463,6 +555,12 @@ func (s *mountState) RefreshDynamicMatched(p string) (bool, error) {
 		return false, nil
 	}
 	if s.hasTree(prefix) {
+		return true, nil
+	}
+	if s.exactRoots[prefix] {
+		// A literal entry is never installed from the pattern: its tree was
+		// opened at allocation and keeps that inode. Without one, the rule it
+		// also happens to match does not get to create a second tree.
 		return true, nil
 	}
 	if err := s.installTree(prefix, anchor, anchorResolved, readOnly); err != nil {
@@ -569,10 +667,109 @@ func (s *mountState) route(filename string) route {
 	return route{kind: sourceRemote}
 }
 
-func (s *mountState) overlay(p string) []proto.DirEntry {
+// overlayView is what a directory listing takes from this view rather than from
+// the daemon: the entries whose backing exists right now, and the names the
+// configuration claims as local even when that backing is currently missing.
+// A missing local name stays local, because route() sends its lookup to the
+// local tree; listing the daemon's same-named entry would advertise a name that
+// cannot be opened, and a stale compile-time overlay would do the same after a
+// delete. Present host entries carry their current attributes, not the mode the
+// tree had when it was compiled.
+//
+// candidates are names the daemon listed at p. A dynamic glob may cover a name
+// before any lookup installed its tree, so the compiled children map does not
+// know about it yet; checking the candidates keeps enumeration consistent with
+// lookup without scanning ancestors that cannot be reached through this path.
+type overlayView struct {
+	entries []proto.DirEntry
+	shadow  map[string]bool
+}
+
+func (s *mountState) overlayView(p string, candidates []string) overlayView {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]proto.DirEntry(nil), s.children[p]...)
+	declared := append([]proto.DirEntry(nil), s.children[p]...)
+	s.mu.Unlock()
+	view := overlayView{
+		entries: make([]proto.DirEntry, 0, len(declared)+len(candidates)),
+		shadow:  make(map[string]bool, len(declared)+len(candidates)),
+	}
+	seen := make(map[string]bool, len(declared)+len(candidates))
+	addLocal := func(name string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		child := path.Join(p, name)
+		r := s.route(child)
+		if r.kind != sourceHost || r.tree == nil {
+			return
+		}
+		view.shadow[name] = true
+		host, owned, err := s.resolveHost(child, r)
+		if err != nil {
+			return
+		}
+		attr, err := host.stat()
+		if owned {
+			host.close()
+		}
+		if err != nil {
+			return
+		}
+		view.entries = append(view.entries, proto.DirEntry{Name: name, Mode: attr.Mode})
+	}
+
+	for _, entry := range declared {
+		child := path.Join(p, entry.Name)
+		r := s.route(child)
+		if r.kind == sourceHost && r.tree != nil {
+			// Only a host-tree entry can appear or disappear during a mount.
+			// Exact assets are compiled once and keep their snapshotted mode,
+			// so statting every one of them on each listing would buy nothing.
+			view.shadow[entry.Name] = true
+			host, owned, err := s.resolveHost(child, r)
+			if err != nil {
+				seen[entry.Name] = true
+				continue
+			}
+			attr, err := host.stat()
+			if owned {
+				host.close()
+			}
+			if err != nil {
+				seen[entry.Name] = true
+				continue
+			}
+			entry.Mode = attr.Mode
+		}
+		seen[entry.Name] = true
+		view.entries = append(view.entries, entry)
+	}
+
+	for _, name := range candidates {
+		if seen[name] || name == "" || name == "." || name == ".." {
+			continue
+		}
+		child := path.Join(p, name)
+		if !s.isDynamicRoot(child) {
+			continue
+		}
+		// A dynamic rule owns this name. With refresh disabled the test hook
+		// keeps the daemon view authoritative, matching the production
+		// "no runtime refresh" mode; otherwise resolve ownership the same way
+		// Lookup does and shadow the daemon name when local backing is absent.
+		if s.noRefresh {
+			seen[name] = true
+			continue
+		}
+		if _, err := s.RefreshDynamicMatched(child); err != nil {
+			view.shadow[name] = true
+			seen[name] = true
+			continue
+		}
+		addLocal(name)
+	}
+	return view
 }
 
 func (s *mountState) isDirectory(p string) bool {
@@ -732,10 +929,17 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 	}
 	var candidates []candidate
 	if at != "" {
-		overlay := s.overlay(at)
-		covered := make(map[string]bool, len(overlay))
-		for _, entry := range overlay {
+		names := make([]string, 0, len(kept))
+		for _, entry := range kept {
+			names = append(names, entry.Name)
+		}
+		view := s.overlayView(at, names)
+		covered := make(map[string]bool, len(view.entries)+len(view.shadow))
+		for _, entry := range view.entries {
 			covered[entry.Name] = true
+		}
+		for name := range view.shadow {
+			covered[name] = true
 		}
 		for _, entry := range kept {
 			if entry.Created || covered[entry.Name] || entry.Attr.Ino == 0 {
@@ -927,10 +1131,16 @@ func (s *mountState) close() error {
 	return result
 }
 
-// openLocalTree follows only the explicitly configured root at construction.
+// openLocalTree resolves only the explicitly configured root at construction.
 // Every later component is resolved relative to the pinned descriptor with
-// O_NOFOLLOW. A missing root keeps a pinned nearest-existing parent so it can
-// be created, without falling back to the daemon or following a later symlink.
+// O_NOFOLLOW. The root itself stays pinned: an exact entry names one directory,
+// and a path replaced after the mount must not redirect reads or writes into a
+// different inode. This surviving descriptor is what lets a configuration tree
+// keep its contents when its host path is renamed away or replaced by a
+// symlink; the root's name is not re-consulted on every operation.
+//
+// A missing root keeps a pinned nearest-existing parent so it can be created,
+// without falling back to the daemon or following a later symlink.
 func openLocalTree(prefix string, readOnly bool) *localTree {
 	tree := &localTree{prefix: prefix, readOnly: readOnly}
 	candidate := prefix
@@ -964,11 +1174,18 @@ func openLocalTree(prefix string, readOnly bool) *localTree {
 }
 
 // openLocalTreeRelative pins pinRoot and walks relative one component at a time
-// with O_NOFOLLOW. The first missing or non-directory component is where the
-// walk stops: the last directory opened stays pinned and the rest is kept in
-// relative, so a later mkdir creates exactly those components inside the
-// authorized tree. A symlink is never resolved into extra local authorization;
-// operations through it fail instead.
+// with O_NOFOLLOW. It stops at the parent of the tree root, keeping the root
+// itself in relative: a tree must never answer for an inode whose name is gone.
+// Pinning the root would keep a removed directory looking present with nlink
+// zero, make rmdir(".") fail EINVAL, and leave its stale name in a listing; the
+// parent pin instead makes the next lookup ENOENT and lets an explicit mkdir
+// recreate the root with the caller's mode.
+//
+// The first missing or non-directory ancestor is where the walk stops: the last
+// directory opened stays pinned and the rest is kept in relative, so a later
+// mkdir creates exactly those components inside the authorized tree. A symlink
+// is never resolved into extra local authorization; operations through it fail
+// instead.
 func openLocalTreeRelative(pinRoot, relative, prefix string, readOnly bool) *localTree {
 	tree := &localTree{prefix: prefix, readOnly: readOnly}
 	dir, err := pinHostDirectoryPath(pinRoot)
@@ -977,6 +1194,10 @@ func openLocalTreeRelative(pinRoot, relative, prefix string, readOnly bool) *loc
 		return tree
 	}
 	if relative == "" || relative == "." {
+		// A configured prefix equal to its anchor leaves no component below the
+		// pin. Dynamic patterns always match at least one name below the
+		// anchor, so production reaches this only for a root that is the
+		// anchor itself; there is nothing to unpin in that case.
 		tree.fd = dir
 		return tree
 	}
@@ -986,7 +1207,9 @@ func openLocalTreeRelative(pinRoot, relative, prefix string, readOnly bool) *loc
 		return tree
 	}
 	parts := strings.Split(relative, "/")
-	for i := 0; i < len(parts); i++ {
+	// Only ancestors are opened. The final component is the tree root and is
+	// validated below without being pinned.
+	for i := 0; i < len(parts)-1; i++ {
 		if parts[i] == "" || parts[i] == "." {
 			continue
 		}
@@ -1005,7 +1228,28 @@ func openLocalTreeRelative(pinRoot, relative, prefix string, readOnly bool) *loc
 		tree.err = err
 		return tree
 	}
+	// Validate the leaf now, while a symlink or a non-directory root is still a
+	// configuration error. A missing root is installable: the first mkdir is
+	// what creates it, with the requested mode.
+	if host, err := pinHostAt(dir, parts[len(parts)-1]); err == nil {
+		mode := kind(host.attr.Mode)
+		host.close()
+		if mode != proto.SIFDIR {
+			dir.Close()
+			if mode == proto.SIFLNK {
+				tree.err = syscall.ELOOP
+			} else {
+				tree.err = syscall.ENOTDIR
+			}
+			return tree
+		}
+	} else if !errors.Is(err, syscall.ENOENT) {
+		dir.Close()
+		tree.err = err
+		return tree
+	}
 	tree.fd = dir
+	tree.relative = parts[len(parts)-1]
 	return tree
 }
 

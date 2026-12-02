@@ -334,13 +334,11 @@ func (p *Plan) EnsureWorkspace(ctx context.Context) error {
 // mergePaths combines the writable and read-only trees into one policy, keeping
 // the read-only flag of each entry.
 func mergePaths(writable, readOnly *paths.Set) *paths.Set {
-	merged, _ := paths.New(append(writable.Roots(), readOnly.ReadOnlyRoots()...), false)
-	ro := map[string]bool{}
-	for _, r := range readOnly.ReadOnlyRoots() {
-		ro[r] = true
-	}
-	merged = merged.WithReadOnly(ro)
-	return merged.WithPatterns(append(writable.Patterns(), readOnly.Patterns()...))
+	// Keep the rule provenance: merging must not turn a glob-selected root into
+	// a literal one or the other way round, because the two follow different
+	// inode semantics for the rest of the session.
+	return writable.With(readOnly).
+		WithPatterns(append(writable.Patterns(), readOnly.Patterns()...))
 }
 
 // targetOf builds the daemon transport. A TLS transport whose configuration
@@ -410,6 +408,7 @@ func (p *Plan) Layout() *fusefs.Layout {
 	return &fusefs.Layout{
 		Remote:       p.Remote,
 		Local:        p.Local,
+		GlobRoots:    p.Local.GlobRoots(),
 		LocalExec:    p.Exec.IsAliasTarget,
 		ExecPaths:    p.Exec.ExecPaths(),
 		RuntimePaths: p.Exec.RuntimePaths(),

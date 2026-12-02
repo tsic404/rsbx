@@ -65,8 +65,32 @@ entry = "/bin/sh"
 # Globs are re-evaluated while the mount is live. A task directory created
 # after the sandbox started still becomes local when a path below it is first
 # looked up or created, so a daemon-started codex-home does not fall through
-# to the remote tree. The matched directory is created on this machine if it
-# does not exist yet; it stays local for the rest of that mount.
+# to the remote tree. A cold view has one limit: that first local access must
+# find the path's remote ancestors in the view, because the sandbox cannot
+# address a child whose parent directory exists on neither side yet.
+#
+# A matched directory stays local for the rest of that mount even when one
+# side removes it. This holds whether the glob was expanded before the session
+# started or refreshed later: an expanded match is addressed by its name under
+# the pattern's anchor, not by the inode it named at allocation, so it can be
+# deleted and rebuilt like any other matched root. The daemon's same-named copy
+# never becomes visible while the tree is declared, and a lookup of a removed
+# root is ENOENT rather than a stat of the deleted inode. A directory listing
+# applies the same rule before any lookup has installed the tree: a name the
+# rule declares local is not listed from the daemon when the local side is
+# missing, and an existing local entry carries its current mode. An explicit
+# mkdir recreates the root on this machine with the requested mode, including
+# modes such as 0300 that its owner cannot open read-only. Unlink of the root
+# is EISDIR, rmdir is ENOTEMPTY unless the tree is empty, and renaming the root
+# is EXDEV; the structural ancestors of a local tree are read-only, so
+# unlinking or removing one is EROFS.
+#
+# An exact path in `paths` keeps the directory it was validated against for the
+# life of the mount; replace that inode and the tree still serves the original
+# contents.
+#
+# Daemon answers may still be reused for up to one second after they were
+# obtained; a name this session removed is never reused.
 paths = []
 
 # Explicit read-only local resource trees. Shared libraries required by the
