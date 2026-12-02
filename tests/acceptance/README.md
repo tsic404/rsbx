@@ -162,6 +162,9 @@ Every check in the tree, with the code seam behind it:
 | 71 | TC-19 `command-created-name-keeps-the-ordinary-window` | B | `TestCommandCreatedNameExpiryStartsAtItsResult` | the window begins when the result is obtained, and a later delete by the command does not restart it; both bounds are client-side request facts |
 | 72 | TC-19 `recreated-name-does-not-inherit-an-old-creation-record` | B | `TestRecreatedNameDoesNotInheritAnOldCreationRecord` | the record belongs to the removed name, not the spelling; a name the command creates at the same path afterwards keeps the ordinary window |
 | 73 | TC-19 `unreadable-parent-keeps-the-creation-record` | B | `TestUnreadableParentKeepsTheCreationRecord` + `TestUnreadableDirectoryKeepsItsCreatedRecords` | a lookup that failed for lack of permission is not an absence; after the permission returns, a name this session created is still asked for on every query |
+| 74 | TC-9 `named-descriptor-lands-remote` | A | `TC-9/run.sh` | a real local program's `execveat(fd, "", AT_EMPTY_PATH)` on a view path; placement is the init the target really sees |
+| 75 | TC-9 `deleted-descriptor-refused` | A | `TC-9/run.sh` | a deleted descriptor over this machine's own bytes; the refusal, the absent daemon process and the daemon's tree are facts of two real machines |
+| 76 | TC-9 `anonymous-descriptor-refused` | A | `TC-9/run.sh` | an anonymous descriptor has no daemon pathname; only the exec supervisor's decision plus the daemon's process table and tree can show the refusal |
 
 TC-16's eight workspace checks are an external-rig gate run by the CI job; they
 are not part of this count.
@@ -182,6 +185,7 @@ criterion, the missing part was added first.
 | `TC-6/run.sh` | TC-6 | AC-4 | read-only declared tree rejects writes and changes neither side, remote view cannot observe local content |
 | `TC-6a/run.sh` | TC-6a | AC-4a | writes to a snapshot program and its runtime dependency fail read-only, the program still runs its startup bytes |
 | `TC-7/run.sh` | TC-7 | AC-5 | unreachable daemon produces no session (the two unit-test cases are listed above) |
+| `TC-9/run.sh` | TC-9 | AC-5 | a named descriptor to a remote path executes on the daemon; a deleted and an anonymous (memfd) descriptor are refused, with no daemon process and no local bytes in the daemon's tree; a plain-kernel control executes both forms outside the session, so a refusal is attributable |
 | `TC-10/run.sh` | TC-10 | AC-5 | a failed remote exec never runs the same-named local program and uploads no local bytes |
 | `TC-10a/run.sh` | TC-10a | AC-5a | a mid-read disconnect fails the read, kills the long command and fails later access; a replaced program still runs the startup snapshot |
 | `TC-11/run.sh` | TC-11 | AC-6 | without Landlock the session is refused and names the capability; the control starts where it is present |
