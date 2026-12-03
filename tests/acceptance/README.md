@@ -165,6 +165,13 @@ Every check in the tree, with the code seam behind it:
 | 74 | TC-9 `named-descriptor-lands-remote` | A | `TC-9/run.sh` | a real local program's `execveat(fd, "", AT_EMPTY_PATH)` on a view path; placement is the init the target really sees |
 | 75 | TC-9 `deleted-descriptor-refused` | A | `TC-9/run.sh` | a deleted descriptor over this machine's own bytes; the refusal, the absent daemon process and the daemon's tree are facts of two real machines |
 | 76 | TC-9 `anonymous-descriptor-refused` | A | `TC-9/run.sh` | an anonymous descriptor has no daemon pathname; only the exec supervisor's decision plus the daemon's process table and tree can show the refusal |
+| 77 | TC-4 `work-ran-on-daemon` | A | `TC-4/run.sh` | the allowlisted entry starts an unlisted child; placement is the init the producer measured and wrote into the product |
+| 78 | TC-4 `product-exists-in-daemon-tree` | A | `TC-4/run.sh` | the daemon's own tree is a second machine; this machine never mounts the project volume, so a local copy would make the view ambiguous |
+| 79 | TC-4 `view-matches-daemon-bytes` | A | `TC-4/run.sh` | the local entry reads through the mount and its lines must equal the daemon's own bytes |
+| 80 | TC-5 `remote-marker-visible-in-view` | A | `TC-5/run.sh` | the marker is absent from this machine's tree, so the view answer can only have come over the wire |
+| 81 | TC-5 `declared-tree-shadowed-in-view` | A | `TC-5/run.sh` | the local entry writes and reads the declared path inside the view; the host bytes and the daemon's absent copy settle the side |
+| 82 | TC-5 `remote-marker-visible-to-remote-process` | A | `TC-5/run.sh` | a /bin/cat outside the allowlist runs on the daemon and must read the remote marker |
+| 83 | TC-5 `local-marker-invisible-to-remote-process` | A | `TC-5/run.sh` | the same daemon process at the local marker's path must fail, and the daemon's tree must not hold it |
 
 TC-16's eight workspace checks are an external-rig gate run by the CI job; they
 are not part of this count.
@@ -182,6 +189,8 @@ criterion, the missing part was added first.
 | `TC-1/run.sh` | TC-1 | AC-1 | placement in a real two-machine rig (see the classification above) |
 | `TC-2/run.sh` | TC-2 | AC-2 | the daemon's executable and its shared library, read back through the view, are byte-for-byte the daemon's own, and the executable's run lands on the daemon |
 | `TC-3/run.sh` | TC-3 | AC-3 | a real installed agent starts; its local configuration write/read stays local and is invisible to the daemon (deployment input: `REAL_TOOLS` or `REAL_MULTICA_CLI`) |
+| `TC-4/run.sh` | TC-4 | AC-3 | the local entry starts an unlisted command that produces a file in the daemon's tree; the product is in the daemon's tree only, and this machine's view reads exactly the daemon's bytes |
+| `TC-5/run.sh` | TC-5 | AC-4 | a daemon-only marker is read from this machine's view and by a daemon process; a marker written into the declared local tree reads back here and fails on the daemon's side, with the declared root asserted reachable in the view |
 | `TC-6/run.sh` | TC-6 | AC-4 | read-only declared tree rejects writes and changes neither side, remote view cannot observe local content |
 | `TC-6a/run.sh` | TC-6a | AC-4a | writes to a snapshot program and its runtime dependency fail read-only, the program still runs its startup bytes |
 | `TC-7/run.sh` | TC-7 | AC-5 | unreachable daemon produces no session (the two unit-test cases are listed above) |
