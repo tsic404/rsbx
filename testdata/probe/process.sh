@@ -61,7 +61,7 @@ binary_pipe(){
   [ "$n" = 16384 ] || { echo "wrote=$n"; return 1; }
   local m; m=$(cat "$f" | wc -c)
   [ "$m" = 16384 ] || { echo "piped=$m"; return 1; }
-  cmp -s "$f" <(cat "$f") || { echo "content differs"; return 1; }
+  cat "$f" | cmp -s - "$f" || { echo "content differs"; return 1; }
 }
 t_binary_pipe(){ if ! command -v python3 >/dev/null 2>&1; then skip binary_pipe "python3 absent"; return; fi
   local e; e=$(binary_pipe 2>&1); local r=$?; if [ $r -eq 2 ]; then skip binary_pipe "python3 failed"; elif [ $r -eq 0 ]; then ok binary_pipe; else bad binary_pipe "${e:0:100}"; fi; }
