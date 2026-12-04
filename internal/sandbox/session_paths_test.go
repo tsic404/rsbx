@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestSessionPathsExpandAfterPrepareWithWorkspace(t *testing.T) {
+func TestSetWorkspaceAfterPrepare__ExpandsGlobPaths(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	for _, helper := range []string{"rsbx-tramp", "rsbx-guard"} {
 		if err := os.WriteFile(filepath.Join(dir, helper), []byte("x"), 0o755); err != nil {
@@ -39,7 +39,7 @@ func TestSessionPathsExpandAfterPrepareWithWorkspace(t *testing.T) {
 	}
 }
 
-func TestSessionPathsRejectControlOverlap(t *testing.T) {
+func TestSessionPathsLocalTreeInCache__RejectsAllocation(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	for _, helper := range []string{"rsbx-tramp", "rsbx-guard"} {
 		if err := os.WriteFile(filepath.Join(dir, helper), []byte("x"), 0o755); err != nil {
@@ -65,7 +65,7 @@ func TestSessionPathsRejectControlOverlap(t *testing.T) {
 	}
 }
 
-func TestWorkspaceIsRefusedBeforeRemoteInitialization(t *testing.T) {
+func TestSetWorkspaceThatBecameLocal__IsRefusedBeforeInit(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	for _, helper := range []string{"rsbx-tramp", "rsbx-guard"} {
 		if err := os.WriteFile(filepath.Join(dir, helper), []byte("x"), 0o755); err != nil {
@@ -97,7 +97,7 @@ func TestWorkspaceIsRefusedBeforeRemoteInitialization(t *testing.T) {
 	}
 }
 
-func TestFrozenSessionPathsIgnoreLaterGlobMatches(t *testing.T) {
+func TestFrozenSessionPaths__IgnoreLaterGlobMatches(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	for _, helper := range []string{"rsbx-tramp", "rsbx-guard"} {
 		if err := os.WriteFile(filepath.Join(dir, helper), []byte("x"), 0o755); err != nil {
@@ -129,7 +129,7 @@ func TestFrozenSessionPathsIgnoreLaterGlobMatches(t *testing.T) {
 	}
 }
 
-func TestSessionPathsKeepReadOnlyDuplicateNonWritable(t *testing.T) {
+func TestSessionPathsDuplicateWritableAndReadOnly__StaysNonWritable(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	for _, helper := range []string{"rsbx-tramp", "rsbx-guard"} {
 		if err := os.WriteFile(filepath.Join(dir, helper), []byte("x"), 0o755); err != nil {

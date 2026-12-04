@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestIsLocalUsesExactExecutableNames(t *testing.T) {
+func TestIsLocalForExactExecutableName__AllowsOnlyExactPath(t *testing.T) {
 	dir := t.TempDir()
 	tool := filepath.Join(dir, "tool")
 	if err := os.WriteFile(tool, []byte("program"), 0o755); err != nil {
@@ -26,7 +26,7 @@ func TestIsLocalUsesExactExecutableNames(t *testing.T) {
 	}
 }
 
-func TestGlobExpandsExistingExecutableFiles(t *testing.T) {
+func TestGlobPatternMatchingTwoExecutables__ExpandsToTwoAbsolutePaths(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"tool-one", "tool-two"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("program"), 0o755); err != nil {
@@ -47,7 +47,7 @@ func TestGlobExpandsExistingExecutableFiles(t *testing.T) {
 	}
 }
 
-func TestMissingDependencyFailsPolicyConstruction(t *testing.T) {
+func TestScriptShebangWithMissingInterpreter__ConstructionFails(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "script")
 	if err := os.WriteFile(file, []byte("#!/nonexistent-rsbx-interpreter\n"), 0o755); err != nil {
 		t.Fatal(err)

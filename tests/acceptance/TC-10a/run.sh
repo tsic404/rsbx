@@ -17,12 +17,13 @@
 # flight: the carrier waits for the session's own in-flight marker before
 # touching the daemon, so the read is not merely "expected" to be running.
 #
-# The content half of (b) is carried by `TestCacheSnapshotKeepsStartupBytes...
-# AfterSourceReplaced` in internal/sandbox: it drives the same capture path the
-# launcher uses and proves the snapshot object keeps the startup bytes after
-# the source file is replaced. This carrier adds the part only a real mount can
-# show: the replaced file is still visible on this machine while the session
-# keeps executing the older snapshot.
+# The content half of (b) is carried by
+# `TestCacheSnapshotAfterSourceReplaced__KeepsStartupBytes` in internal/sandbox:
+# it drives the same capture path the launcher uses and proves the snapshot
+# object keeps the startup bytes after the source file is replaced. This
+# carrier adds the part only a real mount can show: the replaced file is still
+# visible on this machine while the session keeps executing the older
+# snapshot.
 #
 # Exit 0 all checks held; 1 a criterion failed; 77 nothing could be judged.
 set -u

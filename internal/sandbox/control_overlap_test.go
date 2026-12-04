@@ -15,7 +15,7 @@ import (
 //
 // The alias case is the one a name comparison would miss: the local tree and
 // the control base are spelled differently but resolve to the same place.
-func TestSessionControlRejectsEachBaseInsideLocalTree(t *testing.T) {
+func TestSessionControlBaseInsideLocalTree__IsRejected(t *testing.T) {
 	for _, base := range []string{"mount", "cache"} {
 		for _, spelling := range []string{"direct", "alias"} {
 			t.Run(base+"/"+spelling, func(t *testing.T) {
@@ -64,7 +64,7 @@ func TestSessionControlRejectsEachBaseInsideLocalTree(t *testing.T) {
 	}
 }
 
-func TestSessionControlRejectsDynamicGlobOverlap(t *testing.T) {
+func TestSessionControlWithDynamicGlobOverlap__IsRejected(t *testing.T) {
 	dir := t.TempDir()
 	// The dynamic glob matches nothing at startup, but it can intersect the
 	// mount base once a matching directory is created at runtime.
@@ -82,7 +82,7 @@ func TestSessionControlRejectsDynamicGlobOverlap(t *testing.T) {
 	}
 }
 
-func TestSetWorkspaceRejectsDynamicGlobOverlap(t *testing.T) {
+func TestSetWorkspaceWithDynamicGlobOverlap__IsRejected(t *testing.T) {
 	dir := t.TempDir()
 	env := filepath.Join(dir, "workspaces")
 	local, err := paths.New([]string{filepath.Join(env, "*", "*", "codex-home")}, false)
@@ -108,7 +108,7 @@ func TestSetWorkspaceRejectsDynamicGlobOverlap(t *testing.T) {
 // and the resolved one disagree until the session itself creates that
 // directory. Comparing only the literal spelling lets the rule through and the
 // worker then pins a tree that contains the session's own control base.
-func TestSessionControlRejectsAliasAnchorWithMissingTail(t *testing.T) {
+func TestSessionControlAliasAnchorWithMissingTail__IsRejected(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")
 	if err := os.MkdirAll(real, 0o755); err != nil {
@@ -144,7 +144,7 @@ func TestSessionControlRejectsAliasAnchorWithMissingTail(t *testing.T) {
 // alias, then proves three things: the controller's check coordinate is still
 // the authorized tree, the spec handed to the worker carries exactly that
 // coordinate, and allocation still refuses a control base inside it.
-func TestSessionControlUsesTheFrozenWorkerAnchor(t *testing.T) {
+func TestSessionControlAfterAliasRetarget__UsesFrozenAnchor(t *testing.T) {
 	dir := t.TempDir()
 	authorized := filepath.Join(dir, "authorized")
 	outside := filepath.Join(dir, "outside")

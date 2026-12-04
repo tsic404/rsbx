@@ -11,7 +11,7 @@ import (
 // Each way of losing the capability has to be told apart and name what is
 // wrong: no variable at all, a variable that is not an absolute path, and a
 // path whose session is gone.
-func TestRunRefusesWithDistinguishableReasons(t *testing.T) {
+func TestStubMissingSocket__ExitsWithStatus126AndDistinctReasons(t *testing.T) {
 	deadDir := t.TempDir()
 	deadSocket := filepath.Join(deadDir, "session.sock")
 	if err := os.RemoveAll(deadDir); err != nil {
@@ -76,7 +76,7 @@ func TestRunRefusesWithDistinguishableReasons(t *testing.T) {
 // local agent session. The refusal has to name the installation mistake:
 // telling the caller only that the variable is unset sends the operator to
 // the handshake, where there was no session in the first place.
-func TestRunNamesMisinstalledCLI(t *testing.T) {
+func TestStubInstalledAsCLIPath__ReportsMisinstallationAtExit126(t *testing.T) {
 	setStubEnv(t, "", false)
 	code, stderr := runStubWithArgs(t, []string{"/opt/agent/multica", "--help"})
 	if code != 126 {
@@ -93,7 +93,7 @@ func TestRunNamesMisinstalledCLI(t *testing.T) {
 // session capability is missing, the reason is the absent capability, not a
 // CLI installation: telling the operator to replace the alias hides the
 // failure the acceptance carrier is checking.
-func TestRunKeepsMissingCapabilityForForwardingAlias(t *testing.T) {
+func TestStubMissingSocketForwardingAlias__ReportsMissingCapability(t *testing.T) {
 	setStubEnv(t, "", false)
 	code, stderr := runStubWithArgs(t, []string{"tc17-echo", "PAYLOAD"})
 	if code != 126 {

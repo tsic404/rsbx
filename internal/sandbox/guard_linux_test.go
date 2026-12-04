@@ -50,7 +50,7 @@ func guardTestSpec() GuardSpec {
 	}
 }
 
-func TestGuardSpecJSONPreservesKernelBytesAndEmptyEnvironment(t *testing.T) {
+func TestGuardSpecJSON__PreservesKernelBytesAndEmptyEnv(t *testing.T) {
 	for _, env := range [][]string{nil, {}, {"", "BYTES=\xff\xfe"}} {
 		want := guardTestSpec()
 		want.Target = "/entry/\xff"
@@ -76,7 +76,7 @@ func TestGuardSpecJSONPreservesKernelBytesAndEmptyEnvironment(t *testing.T) {
 	}
 }
 
-func TestGuardSpecMarshalRejectsInvalidExecutionPaths(t *testing.T) {
+func TestGuardSpecMarshalInvalidExecPath__IsRejected(t *testing.T) {
 	for _, path := range []string{"", "relative", "/bad\x00path", "/bad/\xff"} {
 		spec := guardTestSpec()
 		spec.ExecPaths = []string{path}
@@ -86,7 +86,7 @@ func TestGuardSpecMarshalRejectsInvalidExecutionPaths(t *testing.T) {
 	}
 }
 
-func TestReadGuardSpecPreservesCapturedFieldsAndOffset(t *testing.T) {
+func TestReadGuardSpecAfterSealedWrite__PreservesFieldsAndConsumesFD(t *testing.T) {
 	t.Setenv("RSBX_GUARD_ARGV", "4:evil")
 	t.Setenv("RSBX_LANDLOCK_EXEC", "/evil")
 	t.Setenv("RSBX_TRAMP_TARGET", "/evil")
@@ -109,7 +109,7 @@ func TestReadGuardSpecPreservesCapturedFieldsAndOffset(t *testing.T) {
 	}
 }
 
-func TestReadGuardSpecAllowsEmptyArgvZeroWithoutInferringTarget(t *testing.T) {
+func TestReadGuardSpecEmptyArgvZero__KeepsTarget(t *testing.T) {
 	spec := guardTestSpec()
 	spec.Argv[0] = ""
 	body, err := json.Marshal(spec)
@@ -125,7 +125,7 @@ func TestReadGuardSpecAllowsEmptyArgvZeroWithoutInferringTarget(t *testing.T) {
 	}
 }
 
-func TestReadGuardSpecRequiresEverySeal(t *testing.T) {
+func TestReadGuardSpecWithMissingSeal__IsRejected(t *testing.T) {
 	body, err := json.Marshal(guardTestSpec())
 	if err != nil {
 		t.Fatal(err)
@@ -156,7 +156,7 @@ func sealName(seal int) string {
 	}
 }
 
-func TestReadGuardSpecRejectsMalformedRecords(t *testing.T) {
+func TestReadGuardSpecMalformedRecord__IsRejected(t *testing.T) {
 	wire := guardSpecWire{
 		Target:    []byte("/bin/entry"),
 		Argv:      [][]byte{[]byte("different")},
@@ -219,7 +219,7 @@ func TestReadGuardSpecRejectsMalformedRecords(t *testing.T) {
 	}
 }
 
-func TestReadGuardSpecEnforcesExactSizeBound(t *testing.T) {
+func TestReadGuardSpecAtSizeLimit__AcceptsBoundAndRejectsOversize(t *testing.T) {
 	body, err := json.Marshal(guardTestSpec())
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +242,7 @@ func TestReadGuardSpecEnforcesExactSizeBound(t *testing.T) {
 	}
 }
 
-func TestVerifyExecutionStatusRequiresAllZeroCapabilitySets(t *testing.T) {
+func TestVerifyExecutionStatusMalformedCaps__IsRejected(t *testing.T) {
 	const status = "Name:\trsbx-guard\n" +
 		"CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n" +
 		"CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n" +

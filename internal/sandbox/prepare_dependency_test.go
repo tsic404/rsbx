@@ -14,7 +14,7 @@ import (
 // can be refused as a whole: once it returns a plan, the caller has a mount
 // and a daemon connection, and a program that cannot be snapshotted would have
 // to be run somewhere else.
-func TestPrepareRejectsUnresolvableRuntimeDependency(t *testing.T) {
+func TestPrepareWithUnresolvableInterpreter__IsRejected(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	prog := filepath.Join(dir, "bad-interpreter")
 	if err := os.WriteFile(prog, []byte("#!/nonexistent-rsbx-interpreter\necho RAN\n"), 0o755); err != nil {

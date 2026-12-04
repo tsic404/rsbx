@@ -114,7 +114,7 @@ func canonicalPolicyFile(t *testing.T, filename string) string {
 	return real
 }
 
-func TestELFRuntimeClosureIsConcreteAndTransitive(t *testing.T) {
+func TestELFRuntimeClosure__IncludesOnlyConcreteTransitiveDependencies(t *testing.T) {
 	t.Setenv("LD_LIBRARY_PATH", "")
 	dir := t.TempDir()
 	program := filepath.Join(dir, "program")
@@ -152,7 +152,7 @@ func TestELFRuntimeClosureIsConcreteAndTransitive(t *testing.T) {
 	}
 }
 
-func TestNestedRuntimeScriptsExposeMetadataWithoutExecuteGrant(t *testing.T) {
+func TestNestedShebangScripts__ExposeMetadataWithoutWideningExecution(t *testing.T) {
 	dir := t.TempDir()
 	native := filepath.Join(dir, "native")
 	middle, alias := filepath.Join(dir, "middle"), filepath.Join(dir, "middle-alias")
@@ -189,7 +189,7 @@ func TestNestedRuntimeScriptsExposeMetadataWithoutExecuteGrant(t *testing.T) {
 	}
 }
 
-func TestEnvShebangCompilesExactCommandArgv(t *testing.T) {
+func TestEnvShebang__SplitsCommandArgvWithoutExecutionGrant(t *testing.T) {
 	dir := t.TempDir()
 	environment, command := filepath.Join(dir, "env"), filepath.Join(dir, "runtime")
 	script := filepath.Join(dir, "script")
@@ -215,7 +215,7 @@ func TestEnvShebangCompilesExactCommandArgv(t *testing.T) {
 	}
 }
 
-func TestRuntimeAndAliasIdentityAreStartupSnapshots(t *testing.T) {
+func TestPolicyAfterAliasRetargeted__KeepsStartupSnapshotAndCopiesExecPaths(t *testing.T) {
 	dir := t.TempDir()
 	first, second, alias := filepath.Join(dir, "first"), filepath.Join(dir, "second"), filepath.Join(dir, "alias")
 	writePolicyFile(t, first, elfFixture("", nil, "", false))

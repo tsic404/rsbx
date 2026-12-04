@@ -55,7 +55,7 @@ func evaluateExecSeccomp(t *testing.T, arch, nr uint32, argument0 uint64) uint32
 	return 0
 }
 
-func TestExecSeccompRejectsCompatAndX32(t *testing.T) {
+func TestExecSeccompCompatOrX32Arch__KillsProcess(t *testing.T) {
 	for _, arch := range []uint32{unix.AUDIT_ARCH_I386, unix.AUDIT_ARCH_ARM, execSeccompAuditArch ^ 0x80000000} {
 		if got := evaluateExecSeccomp(t, arch, unix.SYS_EXECVE, 0); got != unix.SECCOMP_RET_KILL_PROCESS {
 			t.Fatalf("compat architecture %#x returned %#x", arch, got)
@@ -68,7 +68,7 @@ func TestExecSeccompRejectsCompatAndX32(t *testing.T) {
 	}
 }
 
-func TestExecSeccompDeniesMemoryTracingAndNamespaceEscapes(t *testing.T) {
+func TestExecSeccompTracingAndNamespaceSyscalls__ReturnEPERM(t *testing.T) {
 	for _, nr := range []uint32{
 		unix.SYS_PTRACE, unix.SYS_PROCESS_VM_READV, unix.SYS_PROCESS_VM_WRITEV,
 		unix.SYS_PIDFD_GETFD, unix.SYS_USERFAULTFD,
@@ -87,7 +87,7 @@ func TestExecSeccompDeniesMemoryTracingAndNamespaceEscapes(t *testing.T) {
 	}
 }
 
-func TestExecSeccompTracesExecAndPreventsFilterReplacement(t *testing.T) {
+func TestExecSeccompExecSyscalls__AreTraced(t *testing.T) {
 	for _, nr := range []uint32{unix.SYS_EXECVE, unix.SYS_EXECVEAT} {
 		if got := evaluateExecSeccomp(t, execSeccompAuditArch, nr, 0); got != unix.SECCOMP_RET_TRACE {
 			t.Fatalf("exec syscall %d returned %#x, want SECCOMP_RET_TRACE", nr, got)
@@ -108,7 +108,7 @@ func TestExecSeccompTracesExecAndPreventsFilterReplacement(t *testing.T) {
 	}
 }
 
-func TestExecSeccompInspectsCloneAndReturnsClone3ENOSYS(t *testing.T) {
+func TestExecSeccompCloneNamespaceFlags__EPERMAndClone3ENOSYS(t *testing.T) {
 	for _, flags := range []uint64{
 		unix.CLONE_UNTRACED, unix.CLONE_PTRACE, unix.CLONE_NEWCGROUP,
 		unix.CLONE_NEWIPC, unix.CLONE_NEWNET, unix.CLONE_NEWNS, unix.CLONE_NEWPID,
@@ -130,7 +130,7 @@ func TestExecSeccompInspectsCloneAndReturnsClone3ENOSYS(t *testing.T) {
 	}
 }
 
-func TestExecSeccompAllowsOrdinaryIOAndInspection(t *testing.T) {
+func TestExecSeccompOrdinarySyscalls__AreAllowed(t *testing.T) {
 	for _, nr := range []uint32{unix.SYS_READ, unix.SYS_WRITE, unix.SYS_OPENAT, unix.SYS_FUTEX, unix.SYS_RT_SIGACTION, unix.SYS_GETTID} {
 		if got := evaluateExecSeccomp(t, execSeccompAuditArch, nr, 0); got != unix.SECCOMP_RET_ALLOW {
 			t.Fatalf("ordinary syscall %d returned %#x", nr, got)

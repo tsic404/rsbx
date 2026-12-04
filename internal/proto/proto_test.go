@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestFrameRoundTrip(t *testing.T) {
+func TestFrameWriteRead__RoundTripsTypeAndPayload(t *testing.T) {
 	var buf bytes.Buffer
 	payload := []byte("hello frame")
 	if err := WriteFrame(&buf, TStdout, payload); err != nil {
@@ -22,7 +22,7 @@ func TestFrameRoundTrip(t *testing.T) {
 	}
 }
 
-func TestOversizeWriteFrameRejected(t *testing.T) {
+func TestWriteFrameOversizedPayload__RejectedWithoutBytesWritten(t *testing.T) {
 	var buf bytes.Buffer
 	if err := WriteFrame(&buf, TStdout, make([]byte, MaxFrame+1)); err == nil {
 		t.Fatal("oversized payload accepted")
@@ -42,7 +42,7 @@ func (recorder *frameRecorder) Write(data []byte) (int, error) {
 	return recorder.Buffer.Write(data)
 }
 
-func TestWriteFrameCoalescesSmallFilesystemFramesOnly(t *testing.T) {
+func TestWriteFrameSmallFilesystemPayload__UsesOneCoalescedWrite(t *testing.T) {
 	for _, tt := range []struct {
 		typ       byte
 		size      int
@@ -77,13 +77,13 @@ type shortFrameWriter struct{}
 
 func (shortFrameWriter) Write(data []byte) (int, error) { return len(data) - 1, nil }
 
-func TestWriteSmallFrameReportsShortWrite(t *testing.T) {
+func TestWriteFrameShortWriter__ReturnsShortWriteError(t *testing.T) {
 	if err := WriteFrame(shortFrameWriter{}, TFxResp, []byte("reply")); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("WriteFrame error = %v, want short write", err)
 	}
 }
 
-func TestExecReqRoundTrip(t *testing.T) {
+func TestExecReqEncodeDecode__RoundTripsFields(t *testing.T) {
 	in := &ExecReq{
 		Target: "/bin/ls",
 		Argv:   []string{"/bin/ls", "-l", "/"},
@@ -101,7 +101,7 @@ func TestExecReqRoundTrip(t *testing.T) {
 	}
 }
 
-func TestFxRespKinds(t *testing.T) {
+func TestFxRespDecode__RoundTripsEveryKind(t *testing.T) {
 	cases := []*FxResp{
 		{ID: 1, Kind: KData, Data: []byte("body"), Count: 4},
 		{ID: 2, Kind: KDir, Ents: []DirEntry{{Name: "a", Mode: SIFREG}, {Name: "b", Mode: SIFDIR}}},
@@ -129,7 +129,7 @@ func TestFxRespKinds(t *testing.T) {
 	}
 }
 
-func TestFxReqRoundTrip(t *testing.T) {
+func TestFxReqEncodeDecode__RoundTripsFieldsAndOptionalLock(t *testing.T) {
 	in := &FxReq{
 		ID:     7,
 		Op:     FxPwrite,
@@ -168,7 +168,7 @@ func TestFxReqRoundTrip(t *testing.T) {
 	}
 }
 
-func TestFxRespRoundTrip(t *testing.T) {
+func TestFxRespEncodeDecode__RoundTripsFieldsAndOptionalLock(t *testing.T) {
 	in := &FxResp{
 		ID:     9,
 		Kind:   KHandle,

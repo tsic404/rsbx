@@ -9,7 +9,7 @@ import (
 // second daemon could unlink the path, bind again, and leave two listeners
 // where only the last one is reachable — which reads as an intermittent
 // "daemon hangs" and is nearly impossible to see from the outside.
-func TestLockInstanceAllowsOneHolder(t *testing.T) {
+func TestLockInstanceWhileHeld__SecondHolderRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "d.sock.lock")
 	unlock, err := lockInstance(path)
 	if err != nil {
@@ -26,7 +26,7 @@ func TestLockInstanceAllowsOneHolder(t *testing.T) {
 
 // After the first holder releases, another daemon may start. The lock has to
 // follow the process, not the path.
-func TestLockInstanceReleasedOnUnlock(t *testing.T) {
+func TestLockInstanceAfterUnlock__SecondHolderSucceeds(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "d.sock.lock")
 	unlock, err := lockInstance(path)
 	if err != nil {

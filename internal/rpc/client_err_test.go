@@ -54,7 +54,7 @@ func newScriptedFS(t *testing.T, conn *scriptedConn) *FS {
 // waiting request with that cause. Reporting a bare disconnect instead sends
 // the operator looking for a network fault when the peer rejected the
 // certificate.
-func TestRequestReportsReaderCause(t *testing.T) {
+func TestRequestOnConnectionWithReaderError__ReportsReaderCause(t *testing.T) {
 	rejection := errors.New("remote error: tls: bad certificate")
 	fs := newScriptedFS(t, &scriptedConn{readErr: rejection, closed: make(chan struct{})})
 	_, err := fs.Do(&proto.FxReq{Op: proto.FxStat, Path: "/"})
@@ -69,7 +69,7 @@ func TestRequestReportsReaderCause(t *testing.T) {
 // A write that fails after the reader already saw the cause must report that
 // cause: the write symptom (a reset or broken pipe) says nothing about why the
 // peer went away.
-func TestFailedWriteReportsReaderCause(t *testing.T) {
+func TestFailedWriteAfterReaderError__ReportsReaderCause(t *testing.T) {
 	rejection := errors.New("remote error: tls: certificate required")
 	conn := &scriptedConn{
 		readErr:  rejection,

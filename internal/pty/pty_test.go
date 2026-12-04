@@ -20,7 +20,7 @@ func isTerminal(f *os.File) bool {
 // Open must hand back a usable terminal pair. A master that is not a tty, or a
 // slave still locked by TIOCSPTLCK, would fail at the first session instead of
 // here, where the cause is named.
-func TestOpenReturnsUsableTerminalPair(t *testing.T) {
+func TestOpenTerminalPair__ReturnsUsableMasterAndSlave(t *testing.T) {
 	master, slave, err := Open()
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func TestOpenReturnsUsableTerminalPair(t *testing.T) {
 // The window size a session reports is the one the caller set. Resize
 // forwarding depends on this round trip: a terminal that answered zeroes would
 // silently leave the remote program with the wrong geometry.
-func TestSetWinsizeRoundTrip(t *testing.T) {
+func TestSetWinsize__RoundTripsOnMasterAndSlave(t *testing.T) {
 	master, slave, err := Open()
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +75,7 @@ func TestSetWinsizeRoundTrip(t *testing.T) {
 
 // A zero dimension means "not known", so the call leaves the current size
 // alone rather than resizing the terminal to nothing.
-func TestSetWinsizeIgnoresZero(t *testing.T) {
+func TestSetWinsizeZeroDimensions__KeepsCurrentGeometry(t *testing.T) {
 	master, slave, err := Open()
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestSetWinsizeIgnoresZero(t *testing.T) {
 
 // GetWinsize is called on whatever the caller passed as stdin, which is often
 // a pipe or a file. It must answer zeroes instead of failing or blocking.
-func TestGetWinsizeOnNonTerminal(t *testing.T) {
+func TestGetWinsizeNonTerminal__ReturnsZeroSize(t *testing.T) {
 	f, err := os.Create(filepath.Join(t.TempDir(), "not-a-terminal"))
 	if err != nil {
 		t.Fatal(err)

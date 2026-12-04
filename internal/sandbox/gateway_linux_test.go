@@ -73,7 +73,7 @@ func dialGatewayTest(t *testing.T, path string) *net.UnixConn {
 	return unixConn
 }
 
-func TestGatewayPublishesImmutableRequestForPeerPID(t *testing.T) {
+func TestGatewayPublishForPeerPID__IsImmutableSingleUse(t *testing.T) {
 	t.Setenv("RSBX_TRAMP_SOCK", "/override")
 	t.Setenv("RSBX_TRAMP_CMD", "override")
 	t.Setenv("RSBX_TRAMP_TARGET", "/override")
@@ -110,7 +110,7 @@ func TestGatewayPublishesImmutableRequestForPeerPID(t *testing.T) {
 	}
 }
 
-func TestGatewayRejectsUnregisteredAndDuplicatePIDs(t *testing.T) {
+func TestGatewayUnregisteredOrDuplicatePID__IsRejected(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	server := gatewayTestServer(t, dir)
 	if err := server.Publish(os.Getpid()+1, gatewayTestRequest()); err != nil {
@@ -138,7 +138,7 @@ func TestGatewayRejectsUnregisteredAndDuplicatePIDs(t *testing.T) {
 	}
 }
 
-func TestGatewayRejectsMalformedPublishedRequests(t *testing.T) {
+func TestGatewayMalformedRequest__IsRejected(t *testing.T) {
 	server := gatewayTestServer(t, tempDirOutsideTmp(t))
 	for _, tc := range []struct {
 		name   string
@@ -168,7 +168,7 @@ func TestGatewayRejectsMalformedPublishedRequests(t *testing.T) {
 	}
 }
 
-func TestGatewayRejectsUnauthorizedCredentialsWithoutConsuming(t *testing.T) {
+func TestGatewayUnauthorizedPeer__IsDeniedWithoutConsuming(t *testing.T) {
 	server := gatewayTestServer(t, tempDirOutsideTmp(t))
 	if err := server.Publish(os.Getpid(), gatewayTestRequest()); err != nil {
 		t.Fatal(err)
@@ -197,7 +197,7 @@ func gatewayTestWire(status byte, size uint32, body []byte) []byte {
 	return wire
 }
 
-func TestGatewayBoundedFramingRejectsTruncatedAndOversized(t *testing.T) {
+func TestGatewayFraming__RejectsTruncatedAndOversized(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		wire []byte
@@ -250,7 +250,7 @@ type gatewayZeroWriter struct{}
 
 func (gatewayZeroWriter) Write([]byte) (int, error) { return 0, nil }
 
-func TestGatewayFrameRoundTripHandlesPartialIO(t *testing.T) {
+func TestGatewayFrameRoundTrip__HandlesPartialAndZeroWrites(t *testing.T) {
 	req := gatewayTestRequest()
 	body := req.Encode()
 	var writer gatewayChunkWriter
@@ -277,7 +277,7 @@ func TestGatewayFrameRoundTripHandlesPartialIO(t *testing.T) {
 	}
 }
 
-func TestGatewayFrameAllowsExactSizeLimitAndRejectsTrailingData(t *testing.T) {
+func TestGatewayFrameExactSizeLimit__RejectsTrailingData(t *testing.T) {
 	req := gatewayTestRequest()
 	body := req.Encode()
 	trailing := append(bytes.Clone(body), 'x')
@@ -295,7 +295,7 @@ func TestGatewayFrameAllowsExactSizeLimitAndRejectsTrailingData(t *testing.T) {
 	}
 }
 
-func TestGatewayCloseJoinsActiveWorkers(t *testing.T) {
+func TestGatewayCloseWithActiveWorker__JoinsAndRejectsNew(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	server := gatewayTestServer(t, dir)
 	req := gatewayTestRequest()
@@ -345,7 +345,7 @@ func TestGatewayCloseJoinsActiveWorkers(t *testing.T) {
 	}
 }
 
-func TestReadGatewayRequestUsesOnlyFixedSocket(t *testing.T) {
+func TestReadGatewayRequest__DialsOnlyFixedSocket(t *testing.T) {
 	if GatewayRequestSock != "/dev/.rsbx-exec.sock" {
 		t.Fatalf("gateway path changed: %s", GatewayRequestSock)
 	}

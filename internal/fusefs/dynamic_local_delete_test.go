@@ -135,7 +135,7 @@ func installDynamicRoot(t *testing.T, root *Node, remote *mappedRemote, env, hom
 	return task
 }
 
-func TestDynamicLocalDeletedRootBothPinStates(t *testing.T) {
+func TestDeletedDynamicRootInBothPinStates__VanishesAndRebuildsWithRequestedMode(t *testing.T) {
 	for _, existing := range []bool{true, false} {
 		name := "created-after-first-lookup"
 		if existing {
@@ -197,7 +197,7 @@ func TestDynamicLocalDeletedRootBothPinStates(t *testing.T) {
 
 // A local root that disappears must stay local-shadowed: the daemon may still
 // have the same name, but neither lookup nor a directory listing may reveal it.
-func TestDynamicLocalDeletedRootShadowsDaemonBothPinStates(t *testing.T) {
+func TestDeletedDynamicRootOverDaemonCopy__ShadowsRemoteAndStaysEmpty(t *testing.T) {
 	for _, existing := range []bool{true, false} {
 		name := "created-after-first-lookup"
 		if existing {
@@ -252,7 +252,7 @@ func TestDynamicLocalDeletedRootShadowsDaemonBothPinStates(t *testing.T) {
 
 // The overlay entry must carry the host's current attributes, not the mode it
 // had when the tree was compiled.
-func TestDynamicLocalListingUsesCurrentLocalMode(t *testing.T) {
+func TestParentListingOfDynamicRoot__ShowsCurrentHostModeAndHidesDaemonCopy(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	home := filepath.Join(env, "task", "codex-home")
@@ -274,7 +274,7 @@ func TestDynamicLocalListingUsesCurrentLocalMode(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalRootRmdirAndMutationSemantics(t *testing.T) {
+func TestDynamicRootMutationsAndAncestors__FollowLocalDirectoryRules(t *testing.T) {
 	for _, existing := range []bool{true, false} {
 		name := "created-after-first-lookup"
 		if existing {
@@ -370,7 +370,7 @@ func TestDynamicLocalRootRmdirAndMutationSemantics(t *testing.T) {
 // A rename whose source or target matches an uninstalled dynamic tree must
 // install that tree before routing, or the daemon receives a path the
 // configuration says belongs to this machine.
-func TestDynamicLocalRenameRefreshesUninstalledTrees(t *testing.T) {
+func TestRenameTouchingUninstalledDynamicTree__ReturnsEXDEVWithoutDaemonRename(t *testing.T) {
 	t.Run("source", func(t *testing.T) {
 		base := t.TempDir()
 		env := filepath.Join(base, "env")
@@ -427,7 +427,7 @@ func TestDynamicLocalRenameRefreshesUninstalledTrees(t *testing.T) {
 // be addressed by name: the rule, not the inode seen at allocation, is the
 // grant, so a delete and a local mkdir rebuild keep working for the rest of the
 // mount.
-func TestDynamicLocalAllocationTimeRootFollowsEntrySemantics(t *testing.T) {
+func TestAllocationTimeGlobRoot__FollowsNameEntrySemanticsNotPinnedInode(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	home := filepath.Join(env, "task", "codex-home")
@@ -513,7 +513,7 @@ func TestDynamicLocalAllocationTimeRootFollowsEntrySemantics(t *testing.T) {
 // and the local side does not have it, neither the listing nor the retained
 // prefill may advertise the daemon's copy. Local presence must win with local
 // attributes.
-func TestDynamicLocalListingHidesUninstalledRoot(t *testing.T) {
+func TestUninstalledDynamicRootWithRefresh__IsHiddenUntilLocalDirectoryExists(t *testing.T) {
 	for _, disabled := range []bool{false, true} {
 		name := "refresh"
 		if disabled {
@@ -574,7 +574,7 @@ func TestDynamicLocalListingHidesUninstalledRoot(t *testing.T) {
 // against, even when a glob also matches it. The glob must not turn the literal
 // tree into a name: replacing the host path must not redirect this session's
 // reads, and the replaced directory's content is never served.
-func TestExactRootOverlappingGlobKeepsPinnedInode(t *testing.T) {
+func TestLiteralRootAlsoMatchedByGlob__KeepsPinnedInodeAndRejectsReplacement(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	home := filepath.Join(env, "task", "codex-home")
@@ -639,7 +639,7 @@ func TestExactRootOverlappingGlobKeepsPinnedInode(t *testing.T) {
 // Mkdir must not depend on read permission for the mode it just created. A
 // non-privileged worker creating 0300 used to open the new directory read-only
 // to correct the mode, fail EACCES, and leave the directory behind.
-func TestDynamicLocalMkdirNoReadMode(t *testing.T) {
+func TestMkdirWithNoReadBitsInDynamicAndLocalTrees__CreatesWithExactMode(t *testing.T) {
 	t.Run("dynamic-root", func(t *testing.T) {
 		base := t.TempDir()
 		env := filepath.Join(base, "env")
@@ -685,7 +685,7 @@ func TestDynamicLocalMkdirNoReadMode(t *testing.T) {
 // are not atomic, so the change would leave the declared tree. The same
 // descriptor path backs the filesystem's chmod operation; the creation path
 // itself no longer writes a mode (see mkdirExact).
-func TestDynamicLocalMkdirModeDoesNotFollowLeafSymlink(t *testing.T) {
+func TestMkdirModeCorrectionAfterLeafSymlinkSwap__PinsDirectoryAndLeavesTargetUntouched(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "tree")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -743,7 +743,7 @@ func TestDynamicLocalMkdirModeDoesNotFollowLeafSymlink(t *testing.T) {
 // from the parent. Correcting the caller's umask by writing the requested word
 // over the new directory would clear it, and every directory created below
 // would then belong to the creator's group instead of the shared one.
-func TestDynamicLocalMkdirKeepsInheritedSetgid(t *testing.T) {
+func TestMkdirUnderSetgidTree__KeepsInheritedSetgidBit(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("directory setgid inheritance is a Linux behaviour")
 	}
@@ -801,7 +801,7 @@ func TestDynamicLocalMkdirKeepsInheritedSetgid(t *testing.T) {
 // machines that take that branch. The test calls the real fallback function on
 // a host that has fchmodat2, because reproducing ENOSYS here would only test a
 // re-implementation of the branch rather than the branch itself.
-func TestChmodDescriptorFallbackMatchesDescriptorPath(t *testing.T) {
+func TestChmodDescriptorFallback__MatchesFchmodatModeIncludingSetgid(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("fchmodat2 is a Linux syscall")
 	}
@@ -862,7 +862,7 @@ func TestChmodDescriptorFallbackMatchesDescriptorPath(t *testing.T) {
 // creating thread privileged and a chmod-based correction would pass this test.
 // Building a setgid parent owned by another group needs root; the filesystem
 // test stage runs the suite as root in a container.
-func TestDynamicLocalMkdirAppliesOneMaskToSetgidTree(t *testing.T) {
+func TestMkdirUnderForeignSetgidTree__KeepsCallerModeAndInheritedGroup(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("directory setgid inheritance is a Linux behaviour")
 	}
@@ -917,7 +917,7 @@ func TestDynamicLocalMkdirAppliesOneMaskToSetgidTree(t *testing.T) {
 // on top of the caller's, report success, and leave a directory with a mode
 // nobody asked for. The failure is not sticky either, so one failed attempt
 // does not turn every later local mkdir into an error.
-func TestDynamicLocalMkdirFailsWithoutPrivateFSStruct(t *testing.T) {
+func TestMkdirWithoutPrivateFSStruct__FailsThenSucceedsOnRetry(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the per-thread creation mask is a Linux behaviour")
 	}
@@ -1014,7 +1014,7 @@ func setgidParentForOtherGroup(t *testing.T, base string) (string, uint32) {
 // caller kept cannot be undone afterwards (a chmod would drop the inherited
 // S_ISGID). This runs without root and covers the mask handling itself; the
 // foreign-group case above covers the inheritance in CI.
-func TestDynamicLocalMkdirAppliesOnlyTheCallersMask(t *testing.T) {
+func TestMkdirUnderWorkerUmask__AppliesOnlyCallerMask(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the per-thread creation mask is a Linux behaviour")
 	}

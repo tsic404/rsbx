@@ -31,7 +31,7 @@ func openStat(t *testing.T, path string) (*os.File, unix.Stat_t) {
 // live file. Replacing the source after capture must leave the snapshot's
 // content and digest unchanged: a session that re-read the host file would
 // execute whatever a later writer put there.
-func TestCacheSnapshotKeepsStartupBytesAfterSourceReplaced(t *testing.T) {
+func TestCacheSnapshotAfterSourceReplaced__KeepsStartupBytes(t *testing.T) {
 	dir := t.TempDir()
 	store := filepath.Join(dir, "exec-assets")
 	if err := os.Mkdir(store, 0o700); err != nil {
@@ -81,7 +81,7 @@ func TestCacheSnapshotKeepsStartupBytesAfterSourceReplaced(t *testing.T) {
 // A cache object whose bytes no longer match its source is rebuilt rather
 // than trusted: a corrupted snapshot would otherwise run in every later
 // session.
-func TestCacheSnapshotRebuildsCorruptObject(t *testing.T) {
+func TestCacheSnapshotCorruptObject__IsRebuilt(t *testing.T) {
 	dir := t.TempDir()
 	store := filepath.Join(dir, "exec-assets")
 	if err := os.Mkdir(store, 0o700); err != nil {

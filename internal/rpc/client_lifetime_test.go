@@ -59,7 +59,7 @@ func closeFSWithin(t *testing.T, fs *FS) {
 	}
 }
 
-func TestFSCloseReleasesPendingAndRejectsReconnect(t *testing.T) {
+func TestFSCloseWhileRequestPending__FailsItWithNetErrClosedWithoutRedial(t *testing.T) {
 	client, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	var dials atomic.Int32
@@ -101,7 +101,7 @@ func (c *fsWriteNoticeConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-func TestFSCloseReleasesBlockedWrite(t *testing.T) {
+func TestFSCloseDuringBlockedWrite__FailsRequestWithNetErrClosed(t *testing.T) {
 	client, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	conn := &fsWriteNoticeConn{Conn: client, started: make(chan struct{})}
@@ -120,7 +120,7 @@ func TestFSCloseReleasesBlockedWrite(t *testing.T) {
 // filesystem view turns that signal into dropping its retained results; without
 // it a query that the view answered locally would keep succeeding after the
 // daemon is gone.
-func TestFSReportsLostConnection(t *testing.T) {
+func TestFSConnectionDropped__ReportsLostAndFailsPendingRequest(t *testing.T) {
 	client, daemon := net.Pipe()
 	fs := newLifetimeFS(t, func(context.Context) (net.Conn, error) { return client, nil })
 	lost := make(chan struct{})
@@ -138,7 +138,7 @@ func TestFSReportsLostConnection(t *testing.T) {
 	awaitRPC(t, lost)
 }
 
-func TestFSCloseCancelsDial(t *testing.T) {
+func TestFSCloseDuringDial__FailsRequestClosedWithoutRedial(t *testing.T) {
 	started := make(chan struct{})
 	var dials atomic.Int32
 	fs := newLifetimeFS(t, func(ctx context.Context) (net.Conn, error) {
@@ -161,7 +161,7 @@ func TestFSCloseCancelsDial(t *testing.T) {
 	}
 }
 
-func TestFSCloseRejectsRequestsWhileCanceledDialUnwinds(t *testing.T) {
+func TestFSCloseWhileCanceledDialUnwinds__RejectsRequestsAndClosesLateConn(t *testing.T) {
 	client, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -197,7 +197,7 @@ func TestFSCloseRejectsRequestsWhileCanceledDialUnwinds(t *testing.T) {
 	}
 }
 
-func TestFSConcurrentResponsesStayWithTheirRequests(t *testing.T) {
+func TestConcurrentRequestsAnsweredOutOfOrder__ResponsesStayWithTheirRequests(t *testing.T) {
 	client, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	fs := newLifetimeFS(t, func(context.Context) (net.Conn, error) { return client, nil })
@@ -245,7 +245,7 @@ func TestFSConcurrentResponsesStayWithTheirRequests(t *testing.T) {
 	}
 }
 
-func TestFSDroppedConnectionReconnectsOnlyForNextRequest(t *testing.T) {
+func TestFSDroppedConnection__FailedRequestNotRetriedNextRequestRedials(t *testing.T) {
 	firstClient, firstDaemon := net.Pipe()
 	secondClient, secondDaemon := net.Pipe()
 	t.Cleanup(func() { firstDaemon.Close(); secondDaemon.Close() })

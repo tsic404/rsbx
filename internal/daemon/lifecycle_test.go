@@ -86,7 +86,7 @@ func sigFrame(sig syscall.Signal) []byte {
 
 // A non-TTY child must report its real exit status. The old daemon never
 // waited on the child, so /bin/true returned 127.
-func TestExecPipesReportsRealStatus(t *testing.T) {
+func TestExecNonTTYCommand__ReportsRealExitStatus(t *testing.T) {
 	frames, err := runClient(t, &proto.ExecReq{
 		Target: "/bin/sh",
 		Argv:   []string{"/bin/sh", "-c", "exit 42"},
@@ -107,7 +107,7 @@ func TestExecPipesReportsRealStatus(t *testing.T) {
 // child silently saw the daemon's variables. The child is a real program that
 // prints exactly what it received; with the bug, RSBX_TEST_ENV_MARKER (set via
 // the isolated t.Setenv marker) would appear in its output.
-func TestExecEmptyEnvIsExactlyEmpty(t *testing.T) {
+func TestExecWithEmptyEnv__ChildSeesNoEnvironment(t *testing.T) {
 	t.Setenv("RSBX_TEST_ENV_MARKER", "leaked-from-daemon")
 	envBin, err := exec.LookPath("env")
 	if err != nil {
@@ -157,7 +157,7 @@ func TestExecEmptyEnvIsExactlyEmpty(t *testing.T) {
 	}
 }
 
-func TestExecTargetDoesNotReplaceCallerArgvZero(t *testing.T) {
+func TestExecWithCustomArgvZero__TargetDoesNotReplaceIt(t *testing.T) {
 	frames, err := runClient(t, &proto.ExecReq{
 		Target: "/bin/sh",
 		Argv:   []string{"custom-shell-name", "-c", "printf '%s' \"$0\""},
@@ -179,7 +179,7 @@ func TestExecTargetDoesNotReplaceCallerArgvZero(t *testing.T) {
 
 // A signal is decoded and delivered to the child's process group, so a TERM
 // the shell traps surfaces as that shell's exit code.
-func TestSignalForwardedToProcessGroup(t *testing.T) {
+func TestSigTermWhileChildTraps__ReachesProcessGroupAndExits7(t *testing.T) {
 	// TReady only means the process started; the trap is installed slightly
 	// later. The child writes a file once its handler is live, so the signal
 	// below is never a race against shell startup.
@@ -212,7 +212,7 @@ func TestSignalForwardedToProcessGroup(t *testing.T) {
 }
 
 // Dropping the connection cancels the child: nothing outlives the session.
-func TestDisconnectKillsChild(t *testing.T) {
+func TestClientDisconnect__KillsChildProcess(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	c, d := net.Pipe()
 	go func() {
@@ -268,7 +268,7 @@ func TestDisconnectKillsChild(t *testing.T) {
 
 // A missing requested cwd fails the session instead of silently falling back
 // to a guessed directory.
-func TestCwdValidationNoFallback(t *testing.T) {
+func TestExecWithMissingCwd__ReturnsErrorFrameAnd127(t *testing.T) {
 	frames, err := runClient(t, &proto.ExecReq{
 		Target: "/bin/true",
 		Argv:   []string{"/bin/true"},
@@ -288,7 +288,7 @@ func TestCwdValidationNoFallback(t *testing.T) {
 
 // A TTY child that exits naturally reports its real status instead of hanging
 // on the open pty.
-func TestTTYNaturalExit(t *testing.T) {
+func TestTTYChildNaturalExit__ReportsRealStatus(t *testing.T) {
 	frames, err := runClient(t, &proto.ExecReq{
 		Target: "/bin/sh",
 		Argv:   []string{"/bin/sh", "-c", "exit 5"},
@@ -309,7 +309,7 @@ func TestTTYNaturalExit(t *testing.T) {
 // hands the child plain pipes and drains them to EOF before reporting the
 // exit status, so buffered output is flushed rather than discarded with the
 // pipe readers at Wait time.
-func TestOutputTailNotLost(t *testing.T) {
+func TestCommandWithLargeOutput__StreamTailsSurviveChildExit(t *testing.T) {
 	const n = 2000
 	frames, err := runClient(t, &proto.ExecReq{
 		Target: "/bin/sh",

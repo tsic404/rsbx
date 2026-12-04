@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestSeccompInfoRecognizesNativeABIAndEntries(t *testing.T) {
+func TestTraceSyscallInfoNativeABI__ExposesExecNumbers(t *testing.T) {
 	info := traceSyscallInfo{Op: unix.PTRACE_SYSCALL_INFO_SECCOMP, Arch: traceAuditArch}
 	info.Data[0] = unix.SYS_EXECVE
 	if info.Op != unix.PTRACE_SYSCALL_INFO_SECCOMP || info.Arch != traceAuditArch || info.number() != unix.SYS_EXECVE {
@@ -25,7 +25,7 @@ func TestSeccompInfoRecognizesNativeABIAndEntries(t *testing.T) {
 	}
 }
 
-func TestTraceReaderRejectsCorruptMemory(t *testing.T) {
+func TestTraceReaderCorruptMemory__ReturnsError(t *testing.T) {
 	reader := traceReader{pid: 1 << 30, remaining: maxExecBytes}
 	if got, err := reader.vector(0); err != nil || got != nil {
 		t.Fatalf("null vector = %v, %v", got, err)
@@ -36,7 +36,7 @@ func TestTraceReaderRejectsCorruptMemory(t *testing.T) {
 	}
 }
 
-func TestCommittedImageBounds(t *testing.T) {
+func TestImageBoundsStat__ParsesRangesAndRejectsTruncation(t *testing.T) {
 	if _, err := imageBounds([]byte("1234 (odd)comm)) S")); err == nil {
 		t.Fatal("short process stat accepted")
 	}
@@ -70,7 +70,7 @@ func TestCommittedImageBounds(t *testing.T) {
 	}
 }
 
-func TestNULVectorPreservesEmptyFields(t *testing.T) {
+func TestNULVector__PreservesEmptyFieldsAndRejectsUnterminated(t *testing.T) {
 	got, err := nulVector([]byte("\x00\xff\x00end\x00"))
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestNULVectorPreservesEmptyFields(t *testing.T) {
 	}
 }
 
-func TestExecMemoryPreservesKernelVectors(t *testing.T) {
+func TestExecMemoryRelocate__PreservesPathAndVectors(t *testing.T) {
 	argv := []string{"custom-zero", "a\xffb", ""}
 	memory, err := newExecMemory("/project/tool", argv, nil)
 	if err != nil {
@@ -109,7 +109,7 @@ func TestExecMemoryPreservesKernelVectors(t *testing.T) {
 	}
 }
 
-func TestATFDCWDKernelArgument(t *testing.T) {
+func TestATFDCWDArgument__IsSignExtendedNegative(t *testing.T) {
 	// unix.AT_FDCWD is -100. The kernel takes the sign-extended 64-bit
 	// two's-complement form, which is ^uint64(99); convert at run time so
 	// the negative value is never a compile-time uint64 constant.
@@ -119,7 +119,7 @@ func TestATFDCWDKernelArgument(t *testing.T) {
 	}
 }
 
-func TestNativeSyscallInstructionEncoding(t *testing.T) {
+func TestTraceSyscallInstruction__IsSingleNativeInstruction(t *testing.T) {
 	if len(traceSyscallInstruction) == 0 || len(traceSyscallInstruction) > 4 {
 		t.Fatal("syscall instruction encoding must be one native instruction")
 	}
@@ -128,7 +128,7 @@ func TestNativeSyscallInstructionEncoding(t *testing.T) {
 	}
 }
 
-func TestStrayInjectionEventKeepsSignalDeliveries(t *testing.T) {
+func TestStrayInjectionEvent__KeepsSignalCauses(t *testing.T) {
 	// A stop whose signal is not SIGTRAP carries no ptrace event code, which
 	// TrapCause reports as a negative value. SIGURG and the other ordinary
 	// signals a busy session receives must restart the injected call rather
@@ -150,7 +150,7 @@ func TestStrayInjectionEventKeepsSignalDeliveries(t *testing.T) {
 	}
 }
 
-func TestEntryBootstrapExecNeedsEntryGroupAndNoDecision(t *testing.T) {
+func TestEntryBootstrapExec__NeedsEntryGroupWithoutDecision(t *testing.T) {
 	decision := execDecision{expected: execAsset{Path: GuardPath}}
 	// The supervisor's own exec of the guard is reported for the entry group
 	// before any decision exists. It is the only such report accepted.
@@ -197,7 +197,7 @@ func reportTracer(entry int) *tracer {
 // ends only that tracee's bookkeeping. The freeze loop used to dereference the
 // registration note had just dropped and aborted the session with a panic
 // instead of continuing with the tasks that remain.
-func TestInvalidatedReportKeepsFrozenSession(t *testing.T) {
+func TestInvalidatedReportDuringFreeze__KeepsSessionAndDropsTask(t *testing.T) {
 	const active = 4242
 	tr := reportTracer(active)
 	tr.tasks[deadTraceePID] = &traceTask{pid: deadTraceePID, group: deadTraceePID}
@@ -236,7 +236,7 @@ func TestInvalidatedReportKeepsFrozenSession(t *testing.T) {
 // The main loop has the same contract: an invalidated report is consumed and
 // dropped, dispatch is never handed a task that no longer exists, and the
 // session's status still comes from the entry.
-func TestInvalidatedReportKeepsSessionDispatch(t *testing.T) {
+func TestInvalidatedReportDuringDispatch__KeepsEntryStatus(t *testing.T) {
 	const entry = 4242
 	tr := reportTracer(entry)
 	tr.tasks[deadTraceePID] = &traceTask{pid: deadTraceePID, group: deadTraceePID}

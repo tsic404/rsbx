@@ -12,7 +12,7 @@ import (
 
 // The broker is the only host directory inside the sandbox. Its socket must
 // be private to the caller, and it must relay bytes both ways.
-func TestBrokerRelaysAndIsPrivate(t *testing.T) {
+func TestBrokerSocket__IsPrivateAndRelays(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	// A stand-in daemon: it echoes one line back and closes.
 	up, err := net.Listen("unix", filepath.Join(dir, "up.sock"))
@@ -66,7 +66,7 @@ func TestBrokerRelaysAndIsPrivate(t *testing.T) {
 
 // A broker whose upstream refuses must not hang the client: the connection
 // simply closes.
-func TestBrokerFailsFastWhenDaemonDown(t *testing.T) {
+func TestBrokerWithDaemonDown__ClosesClientConnection(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	b, err := newBroker(rpc.Target{Socket: filepath.Join(dir, "missing.sock")}, filepath.Join(dir, "broker"))
 	if err != nil {

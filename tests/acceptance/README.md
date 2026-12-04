@@ -93,35 +93,35 @@ Every check in the tree, with the code seam behind it:
 | 2 | TC-1 `alternating-rounds-one-placement-each` | A | `TC-1/run.sh` | same; a live command line alternating both sides needs two inits |
 | 3 | TC-1 `unlisted-child-remote` | A | `TC-1/run.sh` | the parent is local and the child is not; one process cannot have two pid-1s |
 | 4 | TC-1 `custom-argv0-remote` | A | `TC-1/run.sh` | the claim is *where* the named process ran |
-| 5 | TC-1 `directory-startup-snapshot` | A | `TC-1/run.sh` | policy half in `TestExecPathsSnapshotDirectoryRules`; placement half needs a daemon-only name |
+| 5 | TC-1 `directory-startup-snapshot` | A | `TC-1/run.sh` | policy half in `TestExecPathsForDirectoryRule__SnapshotsExistingExecutablesOnly`; placement half needs a daemon-only name |
 | 6 | TC-6 `readonly-write-fails-both-sides-unchanged` | A | `TC-6/run.sh` | the daemon's same path must be checked as a second tree |
 | 7 | TC-6 `remote-cannot-observe-local-tree` | A | `TC-6/run.sh` | a real remote process has to answer |
 | 8 | TC-6 `local-control-reads-the-tree` | A | `TC-6/run.sh` | the control that makes check 7 meaningful needs the local mount |
 | 9 | TC-6a `asset-and-dependency-writes-readonly` | B | `TC-6a/run.sh` | `captureExecAssets` pins a read-only snapshot; needs a real mount to write against |
 | 10 | TC-6a `program-runs-from-startup-snapshot` | B | `TC-6a/run.sh` | the pinned bytes have to run through the launcher |
 | 11 | TC-6a `daemon-has-no-local-bytes` | A | `TC-6a/run.sh` | only a second tree can prove it never held this content |
-| 12 | TC-7 `daemon-unreachable-no-process` | C + A | `TestSessionDialFailureIsExplicit` + `TC-7/run.sh` | `runSession`'s dial is injected (internal/rpc `session.go`); the carrier keeps the real absent socket and the absence of a process |
-| 13 | TC-7 `remote-workdir-missing-explicit` | C | `TestCwdValidationNoFallback` | drives the daemon's own `resolveCwd`, asserts `TErr` + 127 |
-| 14 | TC-7 `missing-startdir-no-fallback` | C + A | `TestEnsureRefusesMissingStartDirectory` + `TC-7/run.sh` | `workspace.CheckStart` refuses a missing path; the carrier keeps the real `-workspace` start |
-| 15 | TC-8 `missing-target-executability-error` | C | `TestExecMissingTargetIsAnExecutabilityError`, `TestExecNonExecutableTargetIsRefused`, `TestVerifyEntryTarget*` | daemon `exec.Command` refusal and launcher `verifyEntryTarget` |
-| 16 | TC-8 `unresolvable-dependency-start-fails` | C | `TestPrepareRejectsUnresolvableRuntimeDependency`, `TestMissingDependencyFailsPolicyConstruction` | `sandbox.Prepare` calls `policy.New` first and returns; no dial exists yet |
+| 12 | TC-7 `daemon-unreachable-no-process` | C + A | `TestSessionDialFailure__Returns127WithDialCause` + `TC-7/run.sh` | `runSession`'s dial is injected (internal/rpc `session.go`); the carrier keeps the real absent socket and the absence of a process |
+| 13 | TC-7 `remote-workdir-missing-explicit` | C | `TestExecWithMissingCwd__ReturnsErrorFrameAnd127` | drives the daemon's own `resolveCwd`, asserts `TErr` + 127 |
+| 14 | TC-7 `missing-startdir-no-fallback` | C + A | `TestEnsureMissingStartDirectory__RefusesWithoutCreatingIt` + `TC-7/run.sh` | `workspace.CheckStart` refuses a missing path; the carrier keeps the real `-workspace` start |
+| 15 | TC-8 `missing-target-executability-error` | C | `TestExecMissingTarget__ReturnsErrorFrameNamingFile`, `TestExecNonExecutableTarget__ReturnsErrorFrameAndNonZeroExit`, `TestVerifyEntryTarget*` | daemon `exec.Command` refusal and launcher `verifyEntryTarget` |
+| 16 | TC-8 `unresolvable-dependency-start-fails` | C | `TestPrepareWithUnresolvableInterpreter__IsRejected`, `TestScriptShebangWithMissingInterpreter__ConstructionFails` | `sandbox.Prepare` calls `policy.New` first and returns; no dial exists yet |
 | 17 | TC-10 `failed-remote-exec-no-local-fallback` | A | `TC-10/run.sh` | the same-named local program's absence of side effects is a local fact |
 | 18 | TC-10 `no-local-bytes-uploaded` | A | `TC-10/run.sh` | the daemon's own tree is the evidence |
 | 19 | TC-10a `disconnect-fails-read-command-and-access` | A | `TC-10a/run.sh` | needs a real daemon container killed mid-read |
-| 20 | TC-10a `replaced-program-keeps-startup-snapshot` | B + C | `TC-10a/run.sh` + `TestCacheSnapshotKeepsStartupBytesAfterSourceReplaced` | content identity is `cacheSnapshot`; the live-session half needs a real mount |
+| 20 | TC-10a `replaced-program-keeps-startup-snapshot` | B + C | `TC-10a/run.sh` + `TestCacheSnapshotAfterSourceReplaced__KeepsStartupBytes` | content identity is `cacheSnapshot`; the live-session half needs a real mount |
 | 21 | TC-11 `missing-landlock-refuses-start` | B | `TC-11/run.sh` | a real kernel answer is the criterion; seccomp removes it |
 | 22 | TC-11 `control-starts-with-capability` | B | `TC-11/run.sh` | the control that makes check 21 attributable needs the real capability |
-| 23 | TC-12 `mount-inside-local-tree-rejected` | C | `TestSessionControlRejectsEachBaseInsideLocalTree` | `allocateSession` checks both bases, visible and resolved |
-| 24 | TC-12 `cache-inside-local-tree-rejected` | C | same + `TestSessionControlCannotBeExposedThroughLocalSymlink` | the cache base, direct and via alias |
-| 25 | TC-12 `concurrent-sessions-no-shared-child` | C | `TestSessionsOwnDisjointResources` | two plans get distinct mount and cache children |
-| 26 | TC-12 `normal-end-leaves-no-resources` | C | `TestFilesystemWorkerReleasesOnlyOwnedSessionResources` | the worker removes only its own session directories |
+| 23 | TC-12 `mount-inside-local-tree-rejected` | C | `TestSessionControlBaseInsideLocalTree__IsRejected` | `allocateSession` checks both bases, visible and resolved |
+| 24 | TC-12 `cache-inside-local-tree-rejected` | C | same + `TestLocalSymlinkToSessionControl__IsRejected` | the cache base, direct and via alias |
+| 25 | TC-12 `concurrent-sessions-no-shared-child` | C | `TestConcurrentSessions__OwnDisjointResources` | two plans get distinct mount and cache children |
+| 26 | TC-12 `normal-end-leaves-no-resources` | C | `TestFilesystemWorkerCleanup__RemovesOnlyOwnedResources` | the worker removes only its own session directories |
 | 27 | TC-13 `pty_typed_input_consumed` | B | `TC-13/tc13_pty.py` | typed input consumed by the foreground process requires a real terminal |
 | 28 | TC-13 `pty_ctrlc_is_signal` | B | `TC-13/tc13_pty.py` | interrupt delivery through the line discipline |
-| 29 | TC-13 `pty_entry_status_propagated` | B | `TC-13/tc13_pty.py` | daemon half in `TestTTYNaturalExit`; the caller's own status needs the real client |
+| 29 | TC-13 `pty_entry_status_propagated` | B | `TC-13/tc13_pty.py` | daemon half in `TestTTYChildNaturalExit__ReportsRealStatus`; the caller's own status needs the real client |
 | 30 | TC-13 `pty_foreground_handoff` | B | `TC-13/tc13_pty.py` | foreground ownership is a terminal-driver fact |
 | 31 | TC-13 `pty_termios_restored` | B | `TC-13/tc13_pty.py` | the caller's termios is only observable from the caller's terminal |
 | 32 | TC-13 `pipe_stdin_order` | B | `TC-13/tc13_pty.py` | order through the real session |
-| 33 | TC-13 `pipe_exit_status_normal` | B | `TC-13/tc13_pty.py` | daemon half in `TestExecPipesReportsRealStatus`; the pipe end state needs the client |
+| 33 | TC-13 `pipe_exit_status_normal` | B | `TC-13/tc13_pty.py` | daemon half in `TestExecNonTTYCommand__ReportsRealExitStatus`; the pipe end state needs the client |
 | 34 | TC-13 `pipe_signal_exit_distinguishable` | B | `TC-13/tc13_pty.py` | 137 vs 7 is a caller-visible distinction |
 | 35 | TC-15 `dual-concurrent-sessions` | A | `TC-15/run.sh` → `testdata/probe/dual.sh` | live concurrent sessions on one daemon tree |
 | 36 | TC-15 `stress-shared-configuration` | A | `TC-15/run.sh` → `testdata/mixed/stress.sh` | live concurrent sessions at load |
@@ -153,15 +153,15 @@ Every check in the tree, with the code seam behind it:
 | 62 | TC-2 `executable-bytes-match-daemon` | A | `TC-2/run.sh` | two real trees: this machine's copy and the daemon's, compared as bytes |
 | 63 | TC-2 `library-bytes-match-daemon` | A | `TC-2/run.sh` | the shared library has its own comparison; the executable's result never stands in for it |
 | 64 | TC-2 `execution-lands-on-daemon` | A | `TC-2/run.sh` | the program is not allowlisted; both sides' `/proc/1/comm` are measured and required to differ, and a declared name may only confirm the measurement |
-| 65 | TC-19 `missing-name-not-remembered` | B + A | `TC-19/run.sh` + `TestMissingNameIsNeverRemembered` | the request count is a fact about the client's own stream, asserted at the mount; the real second client that creates the name is a carrier fact |
+| 65 | TC-19 `missing-name-not-remembered` | B + A | `TC-19/run.sh` + `TestRepeatedMissingNameLookup__AsksDaemonEachTimeAndSeesLateCreate` | the request count is a fact about the client's own stream, asserted at the mount; the real second client that creates the name is a carrier fact |
 | 66 | TC-19 `removed-name-visible-after-window-and-held-descriptor-keeps-bytes` | A | `TC-19/run.sh` | a name removed by another client during one live session, and a descriptor opened before the removal |
 | 67 | TC-19 `enumeration-does-not-hide-new-names` | A | `TC-19/run.sh` | a child added by another client after this view enumerated the directory, looked up by name and by a later listing |
-| 68 | TC-19 `repeat-resolution-inside-and-after-the-window` | B | `TestRepeatResolveWithinWindowAsksDaemonNothing` + `TestMountOptionsKeepOneSecondWindow` | the request count per resolution and the window itself are both client-side facts |
-| 69 | TC-19 `read-only-close-sends-no-sync` | B | `TestReadOnlyCloseSkipsImplicitSyncButStillCloses` | the close-time request stream is only visible at the mount |
-| 70 | TC-10a `failed-read-fails-the-reader` | B | `TestFailedReadIsNotPresentedAsEndOfFile` | a failing daemon request must not be flattened into a clean end of file; the carrier cannot control the reply |
-| 71 | TC-19 `command-created-name-keeps-the-ordinary-window` | B | `TestCommandCreatedNameExpiryStartsAtItsResult` | the window begins when the result is obtained, and a later delete by the command does not restart it; both bounds are client-side request facts |
-| 72 | TC-19 `recreated-name-does-not-inherit-an-old-creation-record` | B | `TestRecreatedNameDoesNotInheritAnOldCreationRecord` | the record belongs to the removed name, not the spelling; a name the command creates at the same path afterwards keeps the ordinary window |
-| 73 | TC-19 `unreadable-parent-keeps-the-creation-record` | B | `TestUnreadableParentKeepsTheCreationRecord` + `TestUnreadableDirectoryKeepsItsCreatedRecords` | a lookup that failed for lack of permission is not an absence; after the permission returns, a name this session created is still asked for on every query |
+| 68 | TC-19 `repeat-resolution-inside-and-after-the-window` | B | `TestRepeatStatInsideEntryWindow__SendsNoRequestThenAsksAfterWindow` + `TestMountOptions__KeepsOneSecondRetentionWindow` | the request count per resolution and the window itself are both client-side facts |
+| 69 | TC-19 `read-only-close-sends-no-sync` | B | `TestReadOnlyHandleClose__SendsNoSyncButClosesDaemonHandle` | the close-time request stream is only visible at the mount |
+| 70 | TC-10a `failed-read-fails-the-reader` | B | `TestFailedPread__ReturnsErrorNotEOF` | a failing daemon request must not be flattened into a clean end of file; the carrier cannot control the reply |
+| 71 | TC-19 `command-created-name-keeps-the-ordinary-window` | B | `TestCommandCreatedName__ExpiresFromResultNotFromLaterDelete` | the window begins when the result is obtained, and a later delete by the command does not restart it; both bounds are client-side request facts |
+| 72 | TC-19 `recreated-name-does-not-inherit-an-old-creation-record` | B | `TestRecreatedNameAfterRemoval__UsesOrdinaryEntryWindow` | the record belongs to the removed name, not the spelling; a name the command creates at the same path afterwards keeps the ordinary window |
+| 73 | TC-19 `unreadable-parent-keeps-the-creation-record` | B | `TestCreationRecordWithUnreadableParent__SurvivesAndKeepsAskingDaemon` + `TestUnreadableDirectoryDuringComparison__KeepsCreatedRecordsAndAnnounces` | a lookup that failed for lack of permission is not an absence; after the permission returns, a name this session created is still asked for on every query |
 | 74 | TC-9 `named-descriptor-lands-remote` | A | `TC-9/run.sh` | a real local program's `execveat(fd, "", AT_EMPTY_PATH)` on a view path; placement is the init the target really sees |
 | 75 | TC-9 `deleted-descriptor-refused` | A | `TC-9/run.sh` | a deleted descriptor over this machine's own bytes; the refusal, the absent daemon process and the daemon's tree are facts of two real machines |
 | 76 | TC-9 `anonymous-descriptor-refused` | A | `TC-9/run.sh` | an anonymous descriptor has no daemon pathname; only the exec supervisor's decision plus the daemon's process table and tree can show the refusal |

@@ -11,11 +11,13 @@
 # entry owns the rig and the environment decisions.
 #
 # The parts a unit test can reach are already covered there:
-# `TestOpenReturnsUsableTerminalPair` and the winsize round trip in
-# internal/pty prove the terminal pair and geometry, while
-# `TestSignalForwardedToProcessGroup`, `TestTTYNaturalExit`,
-# `TestExecPipesReportsRealStatus`, and `TestOutputTailNotLost` in
-# internal/daemon prove signal delivery, TTY exit status, and pipe tail loss.
+# `TestOpenTerminalPair__ReturnsUsableMasterAndSlave` and the winsize round
+# trip in internal/pty prove the terminal pair and geometry, while
+# `TestSigTermWhileChildTraps__ReachesProcessGroupAndExits7`,
+# `TestTTYChildNaturalExit__ReportsRealStatus`,
+# `TestExecNonTTYCommand__ReportsRealExitStatus`, and
+# `TestCommandWithLargeOutput__StreamTailsSurviveChildExit` in internal/daemon
+# prove signal delivery, TTY exit status, and pipe tail loss.
 # What remains here is the caller-visible interaction: typed input, foreground
 # control, termios restoration, and the two distinct pipe end states.
 #

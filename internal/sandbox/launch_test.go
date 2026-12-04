@@ -44,7 +44,7 @@ func testPlan(t *testing.T, allow, trees []string) (*Plan, string) {
 // flags carry only the user namespace, whose mappings must be written at
 // clone time; a clone-time mount/PID namespace can be silently skipped
 // inside an outer container, which is exactly what must not happen.
-func TestLauncherCreatesNamespacesItself(t *testing.T) {
+func TestLaunchSpecUnshareUser__StaysSet(t *testing.T) {
 	spec := &launchSpec{UnshareUser: true}
 	// No launchCloneFlags indirection: the launcher unshares mount/PID/IPC/
 	// UTS itself, and CLONE_NEWUSER is the only flag the parent may pass.
@@ -56,7 +56,7 @@ func TestLauncherCreatesNamespacesItself(t *testing.T) {
 // A session keeps the caller's network namespace. The launcher must not ask
 // the kernel to create a private one, whether or not it creates a user
 // namespace.
-func TestLaunchAttrsDoNotCreateNetworkNamespace(t *testing.T) {
+func TestLaunchAttrs__OmitNetworkNamespaceFlags(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		unshareUser bool
@@ -78,7 +78,7 @@ func TestLaunchAttrsDoNotCreateNetworkNamespace(t *testing.T) {
 
 // The diagnostic view is user-visible; it must not present a network mode or
 // a net namespace that the session no longer has.
-func TestExplainReportsNoNetworkNamespace(t *testing.T) {
+func TestPlanExplain__OmitsNetworkNamespaceState(t *testing.T) {
 	plan, _ := testPlan(t, []string{"/bin/sh"}, nil)
 	out := plan.Explain()
 	for _, unwanted := range []string{"network:", ",net", " net,"} {
@@ -90,7 +90,7 @@ func TestExplainReportsNoNetworkNamespace(t *testing.T) {
 
 // The spec is a bounded JSON document on a dedicated descriptor. It must
 // survive a round trip unchanged, and it must be rejected when oversized.
-func TestSpecRoundTripAndBound(t *testing.T) {
+func TestLaunchSpecJSONRoundTrip__PreservesFieldsAndStaysBounded(t *testing.T) {
 	plan, dir := testPlan(t, []string{"/bin/sh"}, nil)
 	b, err := newBroker(plan.Target, filepath.Join(dir, "broker"))
 	if err != nil {
@@ -137,7 +137,7 @@ func TestSpecRoundTripAndBound(t *testing.T) {
 // A spec without the exec allowlist is rejected: the supervisor would have
 // no basis for a single exec decision, and silently starting without one is
 // the weak fallback the design forbids.
-func TestSpecRequiresExecPathsAndAssets(t *testing.T) {
+func TestLaunchSpecMissingPinnedAssets__IsRejected(t *testing.T) {
 	// readLaunchSpec enforces the contract, not the JSON codec: exercise the
 	// validator through a pipe the way runLauncher reads it. Each case omits
 	// one mandatory part of the pinned launch contract.
@@ -169,7 +169,7 @@ func TestSpecRequiresExecPathsAndAssets(t *testing.T) {
 
 // MaybeRunLauncher must leave an ordinary command line alone: the internal
 // flag is not part of the public interface.
-func TestMaybeRunLauncherIgnoresNormalArgs(t *testing.T) {
+func TestMaybeRunLauncherWithNormalArgs__ReturnsFalse(t *testing.T) {
 	if MaybeRunLauncher() {
 		t.Fatal("ordinary argv taken for the launcher")
 	}
@@ -177,7 +177,7 @@ func TestMaybeRunLauncherIgnoresNormalArgs(t *testing.T) {
 
 // The launcher spec must carry the helper directory, the exact execution
 // grants and a gateway socket path that only the reserved broker serves.
-func TestLauncherSpecCarriesHelpers(t *testing.T) {
+func TestLaunchSpec__CarriesHelperDirAndGrants(t *testing.T) {
 	plan, _ := testPlan(t, []string{"/bin/sh"}, nil)
 	plan.Trampoline = "/opt/rsbx/rsbx-tramp"
 	plan.Guard = "/opt/rsbx/rsbx-guard"
@@ -214,7 +214,7 @@ func TestLauncherSpecCarriesHelpers(t *testing.T) {
 
 // A non-UTF-8 argv/env byte vector must cross the spec wire unchanged: JSON
 // string encoding would silently replace caller bytes with U+FFFD.
-func TestSpecWirePreservesKernelBytes(t *testing.T) {
+func TestLaunchSpecWire__PreservesNonUTF8Bytes(t *testing.T) {
 	spec := launchSpec{
 		Mount:      "/mnt/x",
 		BrokerDir:  "/.rsbx-rpc",
@@ -243,7 +243,7 @@ func TestSpecWirePreservesKernelBytes(t *testing.T) {
 // The guard binary must exist next to the trampoline: the Dockerfile and CI
 // both build them together, and a missing one is a packaging error that has
 // to surface at Prepare time, not at first exec.
-func TestPrepareRequiresBothHelpers(t *testing.T) {
+func TestPrepareWithoutGuard__IsRejected(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	tramp := filepath.Join(dir, "rsbx-tramp")
 	if err := os.WriteFile(tramp, []byte("x"), 0o755); err != nil {

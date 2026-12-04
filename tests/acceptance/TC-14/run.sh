@@ -13,11 +13,11 @@
 #      (SIGKILL, so no cleanup of its own can run). The same absence must
 #      follow, and a session started afterwards must still work.
 #
-# `internal/daemon`'s lifecycle tests cover neither fact: `TestDisconnectKills-
-# Child` drives one command over one pipe in one process, and `TestSignal-
-# ForwardedToProcessGroup` signals one process group. Neither can express a
-# descendant that left the group, and neither can show that two machines are
-# clean afterwards.
+# `internal/daemon`'s lifecycle tests cover neither fact:
+# `TestClientDisconnect__KillsChildProcess` drives one command over one pipe in
+# one process, and `TestSigTermWhileChildTraps__ReachesProcessGroupAndExits7`
+# signals one process group. Neither can express a descendant that left the
+# group, and neither can show that two machines are clean afterwards.
 #
 # Placement is measured, never inferred from a container name: every process
 # records the `/proc/1/comm` it really sees, and the carrier compares that with

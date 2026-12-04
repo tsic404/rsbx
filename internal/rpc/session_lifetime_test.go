@@ -78,7 +78,7 @@ func (c *finalFrameConn) SetDeadline(time.Time) error      { return nil }
 func (c *finalFrameConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *finalFrameConn) SetWriteDeadline(time.Time) error { return nil }
 
-func TestSessionKeepsReplyWhenLateWriteFails(t *testing.T) {
+func TestSessionLateWriteFailureAfterExit__KeepsExitCode(t *testing.T) {
 	var reply bytes.Buffer
 	if err := proto.WriteFrame(&reply, proto.TExit, proto.ExitPayload(23)); err != nil {
 		t.Fatal(err)
@@ -107,7 +107,7 @@ type sessionErrorWriter struct{ err error }
 
 func (w sessionErrorWriter) Write([]byte) (int, error) { return 0, w.err }
 
-func TestSessionClosesTransportBeforeJoiningBlockedStdin(t *testing.T) {
+func TestSessionExitWithBlockedStdin__ClosesTransportWithoutClosingCallerStdin(t *testing.T) {
 	writeErr := errors.New("output failed")
 	for _, tc := range []struct {
 		name    string
@@ -184,7 +184,7 @@ func TestSessionClosesTransportBeforeJoiningBlockedStdin(t *testing.T) {
 	}
 }
 
-func TestSessionCancellationWakesOwnedStdin(t *testing.T) {
+func TestSessionCancellation__Returns127AndLeavesCallerStdinReadable(t *testing.T) {
 	client, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	in, input, err := os.Pipe()
@@ -225,7 +225,7 @@ func TestSessionCancellationWakesOwnedStdin(t *testing.T) {
 	}
 }
 
-func TestSessionDisconnectBeforeExitIsAnError(t *testing.T) {
+func TestSessionDisconnectBeforeExit__Returns127WithError(t *testing.T) {
 	client, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	served := make(chan error, 1)
@@ -249,7 +249,7 @@ func TestSessionDisconnectBeforeExitIsAnError(t *testing.T) {
 	}
 }
 
-func TestCancellableFileReaderWakesWithoutClosingOriginal(t *testing.T) {
+func TestCancellableReaderCancel__WakesBlockedReadAndKeepsOriginalOpen(t *testing.T) {
 	in, input, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -295,7 +295,7 @@ func TestCancellableFileReaderWakesWithoutClosingOriginal(t *testing.T) {
 	}
 }
 
-func TestCancellableReaderClosedFileFails(t *testing.T) {
+func TestCancellableReaderOnClosedFile__ReturnsError(t *testing.T) {
 	in, input, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -308,7 +308,7 @@ func TestCancellableReaderClosedFileFails(t *testing.T) {
 	}
 }
 
-func TestSessionRejectsMissingTargetBeforeDial(t *testing.T) {
+func TestSessionInvalidExecRequest__RejectsBeforeDial(t *testing.T) {
 	for _, req := range []*proto.ExecReq{
 		nil,
 		{Argv: []string{"argv-zero"}},

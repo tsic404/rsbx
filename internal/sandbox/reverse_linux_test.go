@@ -14,7 +14,7 @@ import (
 	"rsbx/internal/proto"
 )
 
-func TestReverseTargetRequiresAbsoluteAllowedPath(t *testing.T) {
+func TestReverseTarget__RequiresAbsoluteAllowedPath(t *testing.T) {
 	spec := &launchSpec{ReverseAllow: []string{"/usr/bin/env", "/usr/bin/env2", "/home/tsic/rsbx-itest/agent-bin/multica"}}
 	if _, err := reverseTarget(spec, &proto.ExecReq{Target: "env", Argv: []string{"env"}}); err == nil || !strings.Contains(err.Error(), "not in local.allow") {
 		t.Fatalf("bare command was accepted: %v", err)
@@ -30,7 +30,7 @@ func TestReverseTargetRequiresAbsoluteAllowedPath(t *testing.T) {
 	}
 }
 
-func TestReverseTargetRejectsUnsafeInputs(t *testing.T) {
+func TestReverseTargetUnsafeRequest__IsRejected(t *testing.T) {
 	spec := &launchSpec{ReverseAllow: []string{"/bin/sh"}}
 	for _, test := range []proto.ExecReq{
 		{Target: "/bin/sh", Argv: []string{"sh"}, TTY: true},
@@ -44,7 +44,7 @@ func TestReverseTargetRejectsUnsafeInputs(t *testing.T) {
 	}
 }
 
-func TestReverseListenerRejectsBadTokenAndDeniesUnknownCommand(t *testing.T) {
+func TestReverseListener__RejectsBadTokenAndDeniesUnlistedCommand(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func TestReverseListenerRejectsBadTokenAndDeniesUnknownCommand(t *testing.T) {
 	}
 }
 
-func TestBridgeReverseKeepsOutputBeforeExitFrame(t *testing.T) {
+func TestBridgeReverse__SendsOutputBeforeExitFrame(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

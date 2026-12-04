@@ -10,7 +10,7 @@ import (
 
 // A call that already names its errno must report that value. Mapping EINVAL
 // onto EIO is what made a malformed lock length look like a broken disk.
-func TestOfKeepsTheErrnoTheErrorCarries(t *testing.T) {
+func TestOfErrorCarryingErrno__ReturnsCarriedErrno(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
@@ -34,7 +34,7 @@ func TestOfKeepsTheErrnoTheErrorCarries(t *testing.T) {
 }
 
 // Only an error that carries no errno falls back to the text.
-func TestOfTextIsTheLastResort(t *testing.T) {
+func TestOfTextOnlyError__FallsBackToTextMapping(t *testing.T) {
 	if got := Of(errors.New("open x: invalid argument")); got != syscall.EINVAL {
 		t.Fatalf("text-only EINVAL = %v, want EINVAL", got)
 	}

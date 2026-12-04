@@ -9,7 +9,7 @@ import (
 
 // The cache boundaries a caller can observe are part of the contract, so they
 // are pinned here rather than left to whatever a future edit happens to pass.
-func TestMountOptionsKeepOneSecondWindow(t *testing.T) {
+func TestMountOptions__KeepsOneSecondRetentionWindow(t *testing.T) {
 	opts := mountOptions()
 
 	// The windows are decided per source by the filesystem: a local tree is kept

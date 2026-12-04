@@ -412,7 +412,7 @@ func hostFile(t *testing.T, root, name string, data []byte, mode os.FileMode) st
 // A path resolved once is answered from the view for the rest of the window:
 // the second stat must not reach the daemon at all. This is the lower bound the
 // contract states, and the behaviour a zero-cache mount cannot produce.
-func TestRepeatResolveWithinWindowAsksDaemonNothing(t *testing.T) {
+func TestRepeatStatInsideEntryWindow__SendsNoRequestThenAsksAfterWindow(t *testing.T) {
 	mnt, root, remote := cacheMountWith(t, func(root string) LocalPaths { return readOnlyTree{prefix: root} })
 	p := hostFile(t, root, "config.toml", []byte("setting = 1\n"), 0o644)
 	view := inView(mnt, p)
@@ -457,7 +457,7 @@ func TestRepeatResolveWithinWindowAsksDaemonNothing(t *testing.T) {
 // has nothing to do with the miss. The assertion that bites is the repeat: a
 // remembered miss answers from the view and sends nothing, which is exactly the
 // stale "not found" the contract forbids.
-func TestMissingNameIsNeverRemembered(t *testing.T) {
+func TestRepeatedMissingNameLookup__AsksDaemonEachTimeAndSeesLateCreate(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	missing := filepath.Join(root, "absent.txt")
 	view := inView(mnt, missing)
@@ -493,7 +493,7 @@ func TestMissingNameIsNeverRemembered(t *testing.T) {
 // writable tree: the exception in C-19 covers names this session created, not
 // every name in a tree the session may write. The window is a bound: the next
 // resolution after it reaches the daemon again.
-func TestExternalRemoteNameIsRetainedForOneSecond(t *testing.T) {
+func TestExternallyCreatedName__RetainedForEntryWindowThenRefetched(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := hostFile(t, root, "project.txt", []byte("content"), 0o644)
 	view := inView(mnt, p)
@@ -524,7 +524,7 @@ func TestExternalRemoteNameIsRetainedForOneSecond(t *testing.T) {
 // reply, and every later resolution has to reach the daemon, so a delete or
 // rename by this session is visible on the next query rather than a second
 // later.
-func TestSessionCreatedNameAsksDaemonOnEveryQuery(t *testing.T) {
+func TestSessionCreatedName__AsksDaemonOnEveryQuery(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	view := filepath.Join(mnt, root, "made.txt")
 	if err := os.WriteFile(view, []byte("content"), 0o644); err != nil {
@@ -546,7 +546,7 @@ func TestSessionCreatedNameAsksDaemonOnEveryQuery(t *testing.T) {
 // C-19 requires the local program's remote path access to fail explicitly,
 // which is only possible because the view keeps daemon-derived results and
 // drops them when the connection dies. A kernel-held entry has no such signal.
-func TestRetainedRemoteResultIsNotAnsweredAfterDisconnect(t *testing.T) {
+func TestRetainedRemoteResultAfterDisconnect__FailsExplicitlyThenRecovers(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := hostFile(t, root, "warm.txt", []byte("bytes"), 0o644)
 	view := inView(mnt, p)
@@ -579,7 +579,7 @@ func TestRetainedRemoteResultIsNotAnsweredAfterDisconnect(t *testing.T) {
 // daemon. Such a directory is locally known, but its mode, inode and size are
 // remote facts; after a disconnect the query must fail rather than report the
 // attributes the view obtained before it.
-func TestUnionAncestorIsNotAnsweredAfterDisconnect(t *testing.T) {
+func TestStructuralUnionAncestorAfterDisconnect__FailsExplicitly(t *testing.T) {
 	mnt, root, remote := cacheMountWith(t, func(root string) LocalPaths { return readOnlyTree{prefix: root} })
 	ancestor := filepath.Dir(root)
 	view := inView(mnt, ancestor)
@@ -606,7 +606,7 @@ func TestUnionAncestorIsNotAnsweredAfterDisconnect(t *testing.T) {
 // A directory enumeration is one result with one expiry. Re-enumerating inside
 // the window reuses it and asks the daemon for no listing; after the window the
 // next enumeration obtains a new result.
-func TestRemoteDirectoryListingIsRetainedForOneSecond(t *testing.T) {
+func TestRemoteDirectoryListing__ReusesInsideEntryWindowThenRelists(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	dir := filepath.Join(root, "listed")
 	hostFile(t, dir, "one.txt", []byte("one"), 0o644)
@@ -637,7 +637,7 @@ func TestRemoteDirectoryListingIsRetainedForOneSecond(t *testing.T) {
 // listed child inside the window asks the daemon nothing; re-enumerating in the
 // middle does not restart the window, so the same child reaches the daemon once
 // the original listing is a second old.
-func TestListedChildAttributesExpireWithTheListing(t *testing.T) {
+func TestListedChildAttributes__ExpireWithListingWithoutRenewal(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	dir := filepath.Join(root, "children")
 	child := hostFile(t, dir, "child.txt", []byte("bytes"), 0o644)
@@ -675,7 +675,7 @@ func TestListedChildAttributesExpireWithTheListing(t *testing.T) {
 // retention window. The session reaches the tree two ways: through this view,
 // and through the commands it runs on the daemon. Both are exercised here,
 // because only the first passes through the filesystem's own callbacks.
-func TestSessionMutationsAreVisibleOnTheNextQuery(t *testing.T) {
+func TestSessionMutationsThroughViewAndCommands__VisibleOnNextQuery(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	view := func(rel string) string { return filepath.Join(mnt, root, rel) }
 
@@ -772,7 +772,7 @@ func TestSessionMutationsAreVisibleOnTheNextQuery(t *testing.T) {
 // once: the command never passes through the view, so the daemon reports the
 // removal and the next query reaches it. A command that changes nothing must
 // not cost the view the answers it already holds.
-func TestDaemonCommandMutationIsVisibleOnTheNextQuery(t *testing.T) {
+func TestDaemonCommandRemoval__VisibleNextQueryWhileNoopKeepsRetention(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := filepath.Join(root, "built.txt")
 	view := inView(mnt, p)
@@ -818,7 +818,7 @@ func TestDaemonCommandMutationIsVisibleOnTheNextQuery(t *testing.T) {
 // result, and a later delete does not start a new window. The query after the
 // original expiry must reach the daemon even though the delete happened less
 // than a second before it.
-func TestCommandCreatedNameExpiryStartsAtItsResult(t *testing.T) {
+func TestCommandCreatedName__ExpiresFromResultNotFromLaterDelete(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := filepath.Join(root, "built.txt")
 	view := inView(mnt, p)
@@ -871,7 +871,7 @@ func TestCommandCreatedNameExpiryStartsAtItsResult(t *testing.T) {
 // positive entry and keeps the one-second window. Without retiring the record on
 // the confirmed absence, the re-created name would inherit it from the first one
 // and ask the daemon on every query inside the window.
-func TestRecreatedNameDoesNotInheritAnOldCreationRecord(t *testing.T) {
+func TestRecreatedNameAfterRemoval__UsesOrdinaryEntryWindow(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := filepath.Join(root, "made.txt")
 	view := inView(mnt, p)
@@ -932,7 +932,7 @@ func TestRecreatedNameDoesNotInheritAnOldCreationRecord(t *testing.T) {
 // this session created must survive that, so once the permission is back every
 // query still reaches the daemon. A view that retired the record here would
 // answer from its own cache and break the first C-19 exception.
-func TestUnreadableParentKeepsTheCreationRecord(t *testing.T) {
+func TestCreationRecordWithUnreadableParent__SurvivesAndKeepsAskingDaemon(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions, so EACCES cannot be produced")
 	}
@@ -982,7 +982,7 @@ func TestUnreadableParentKeepsTheCreationRecord(t *testing.T) {
 // A reply produced while one of the session's commands runs describes a tree
 // that command may still change, so it is never retained: the next query has to
 // reach the daemon even though the command has since finished.
-func TestReplyDuringASessionCommandIsNotRetained(t *testing.T) {
+func TestReplyDuringSessionCommand__IsNotRetained(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := filepath.Join(root, "during.txt")
 	view := inView(mnt, p)
@@ -1007,7 +1007,7 @@ func TestReplyDuringASessionCommandIsNotRetained(t *testing.T) {
 
 // Closing a read-only handle has no durability to wait for: no implicit sync
 // may be sent, while the daemon handle is still closed so locks are released.
-func TestReadOnlyCloseSkipsImplicitSyncButStillCloses(t *testing.T) {
+func TestReadOnlyHandleClose__SendsNoSyncButClosesDaemonHandle(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := hostFile(t, root, "readable.txt", []byte("bytes\n"), 0o644)
 	view := inView(mnt, p)
@@ -1036,7 +1036,7 @@ func TestReadOnlyCloseSkipsImplicitSyncButStillCloses(t *testing.T) {
 
 // A handle opened for writing still syncs on close: the bytes it wrote must be
 // durable before the program is told the close succeeded.
-func TestWritableCloseStillSyncs(t *testing.T) {
+func TestWritableHandleClose__SendsOneSync(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := hostFile(t, root, "writable.txt", []byte("old\n"), 0o644)
 
@@ -1058,7 +1058,7 @@ func TestWritableCloseStillSyncs(t *testing.T) {
 
 // A program's own fsync is a durability request and must still reach the
 // daemon even though the close-time sync is skipped for the same handle.
-func TestExplicitFsyncStillReachesDaemon(t *testing.T) {
+func TestExplicitFsyncOnReadOnlyHandle__ReachesDaemonOnce(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := hostFile(t, root, "explicit.txt", []byte("bytes\n"), 0o644)
 
@@ -1079,7 +1079,7 @@ func TestExplicitFsyncStillReachesDaemon(t *testing.T) {
 // A write whose sync fails must still be reported. Skipping the implicit sync
 // applies to read-only handles only; a writer that could not be made durable
 // must not be told the close succeeded.
-func TestWriteThenSyncFailureStillFails(t *testing.T) {
+func TestWriteThenFailedSync__CloseReturnsError(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := hostFile(t, root, "durability.txt", []byte("old\n"), 0o644)
 
@@ -1098,7 +1098,7 @@ func TestWriteThenSyncFailureStillFails(t *testing.T) {
 
 // The shapes a program uses to build state must work inside the window: making
 // a directory, writing into it and reading the bytes straight back.
-func TestMkdirWriteReadBackWithinWindow(t *testing.T) {
+func TestMkdirWriteReadBackInsideWindow__ReturnsPayload(t *testing.T) {
 	mnt, root, _ := cacheMount(t)
 	dir := inView(mnt, filepath.Join(root, "made", "deeper"))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -1119,7 +1119,7 @@ func TestMkdirWriteReadBackWithinWindow(t *testing.T) {
 
 // Another writer replacing the file is visible at the end of the window, and an
 // already-open handle keeps the bytes it opened with.
-func TestReplacementVisibleAfterWindowAndOldHandleKeepsBytes(t *testing.T) {
+func TestReplacedFileAfterEntryWindow__ServesReplacementWhileOldHandleKeepsBytes(t *testing.T) {
 	mnt, root, _ := cacheMount(t)
 	p := hostFile(t, root, "shared.txt", []byte("first-version"), 0o644)
 	view := inView(mnt, p)
@@ -1161,7 +1161,7 @@ func TestReplacementVisibleAfterWindowAndOldHandleKeepsBytes(t *testing.T) {
 // A descriptor duplicated across two owners must keep working after one of them
 // closes it, and every client close still reaches the daemon so locks are
 // released on the real descriptor rather than only in the client.
-func TestDupThenCloseKeepsDescriptorAndReleasesLocks(t *testing.T) {
+func TestDupThenClose__KeepsDescriptorUsableAndSendsLastClose(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := hostFile(t, root, "locked.txt", []byte("bytes\n"), 0o644)
 	view := inView(mnt, p)
@@ -1208,7 +1208,7 @@ func TestDupThenCloseKeepsDescriptorAndReleasesLocks(t *testing.T) {
 // error returned alongside a non-nil result is silently dropped and a dead
 // connection looks like a clean end of file. The contract says an incomplete
 // read ends in an explicit failure, so this must not be presented as success.
-func TestFailedReadIsNotPresentedAsEndOfFile(t *testing.T) {
+func TestFailedPread__ReturnsErrorNotEOF(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	p := hostFile(t, root, "remote.bin", []byte("payload"), 0o644)
 	view := inView(mnt, p)

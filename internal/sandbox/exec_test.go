@@ -12,7 +12,7 @@ import (
 // An allowlisted command in an exec directory must resolve to the host file,
 // not to the gateway. Otherwise every tool an agent shells out to is
 // redirected, and `stat` of a local tree fails with "no such file".
-func TestAllowlistedCommandIsNotTrapped(t *testing.T) {
+func TestLayoutWithLocalExecDir__GrantsOnlyAllowlistedFile(t *testing.T) {
 	base := tempDirOutsideTmp(t)
 	binDir := filepath.Join(base, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {

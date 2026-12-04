@@ -59,7 +59,7 @@ func TestGatewayExitStatusHelper(t *testing.T) {
 	t.Fatal("exitGatewayStatus returned without exiting")
 }
 
-func TestGatewayPreservesNormalAndNegativeSignalStatus(t *testing.T) {
+func TestExitGatewayStatus__PreservesExitAndSignalStatus(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func TestGatewayPreservesNormalAndNegativeSignalStatus(t *testing.T) {
 	}
 }
 
-func TestGatewayRejectsInvalidNonterminatingSignalStatuses(t *testing.T) {
+func TestExitGatewayInvalidNegativeStatus__ReturnsError(t *testing.T) {
 	for _, code := range []int{-65, -2147483648, -int(syscall.SIGSTOP), -int(syscall.SIGCONT),
 		-int(syscall.SIGCHLD), -int(syscall.SIGWINCH)} {
 		if err := exitGatewayStatus(code); err == nil {
@@ -115,7 +115,7 @@ func ttyTestRequest() *proto.ExecReq {
 	}
 }
 
-func TestGatewayDoesNotTreatNullCharacterDeviceAsTTY(t *testing.T) {
+func TestGatewayDevNullStdio__ClearsTerminalGeometryKeepsCapture(t *testing.T) {
 	device, err := os.OpenFile("/dev/null", os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +132,7 @@ func TestGatewayDoesNotTreatNullCharacterDeviceAsTTY(t *testing.T) {
 	}
 }
 
-func TestGatewayReadsActualTerminalSizeAndPreservesRequest(t *testing.T) {
+func TestGatewayPTYStdio__AppliesRealSizeAndRejectsRedirectedStdout(t *testing.T) {
 	master, slave, err := pty.Open()
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +165,7 @@ func TestGatewayReadsActualTerminalSizeAndPreservesRequest(t *testing.T) {
 	}
 }
 
-func TestGatewayUsesCapturedRequestFixedBrokerAndInheritedStdio(t *testing.T) {
+func TestGatewayMainSource__UsesCapturedRequestFixedBrokerAndInheritedStdio(t *testing.T) {
 	_, testFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate gateway command source")

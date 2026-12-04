@@ -29,7 +29,7 @@ func (f fixedLocal) Roots() []string    { return []string{string(f)} }
 // An agent appends to its own log and transcript. WriteAt is invalid on a file
 // opened with O_APPEND, so an O_APPEND handle must write through Write. Getting
 // this wrong surfaced as EIO on every append and made sessions non-durable.
-func TestAppendHandleDoesNotUseWriteAt(t *testing.T) {
+func TestAppendHandleWrites__PreserveOrderAndBytes(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "log.txt")
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
@@ -59,7 +59,7 @@ func TestAppendHandleDoesNotUseWriteAt(t *testing.T) {
 // SQLite, and every editor that writes then flushes, calls fsync. Without an
 // implementation the kernel answers EOPNOTSUPP, which agents surface as
 // "EIO: i/o error, write" and retry forever.
-func TestFsyncSucceedsForLocalFiles(t *testing.T) {
+func TestLocalFileFsyncViaNodeAndHandle__Succeeds(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "db.sqlite")
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
