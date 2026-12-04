@@ -75,7 +75,7 @@ wait_log_end(){
 # This check judges visibility, not the request count: whether a retained miss
 # would have been observable here depends on where the other client's create
 # lands inside the window, so it cannot be the discriminating assertion. That
-# one is `TestMissingNameIsNeverRemembered`, which counts the requests a repeat
+# one is `TestRepeatedMissingNameLookup__AsksDaemonEachTimeAndSeesLateCreate`, which counts the requests a repeat
 # probe sends; on a mount that remembers misses it fails with "0 requests, want
 # one each". What this check adds is the real second client, and the elapsed
 # time is printed as evidence of how late the name appeared.
@@ -198,8 +198,8 @@ echo TC19-END
 # started to answer for names it did not list, which is the failure the clause is
 # written against. The retained window itself, and the fact that re-enumerating
 # does not restart it, are counted by
-# `TestRemoteDirectoryListingIsRetainedForOneSecond` and
-# `TestListedChildAttributesExpireWithTheListing`.
+# `TestRemoteDirectoryListing__ReusesInsideEntryWindowThenRelists` and
+# `TestListedChildAttributes__ExpireWithListingWithoutRenewal`.
 check_enumeration_does_not_hide_new_names(){
   local remote=$ACC_PROJ/tc19-dir-$$ marker=$WORK/enum.ready log=$WORK/enum.log
   acc_boot "rm -rf $remote && mkdir -p $remote && printf 'old' > $remote/old.txt" >/dev/null 2>&1 || {

@@ -65,7 +65,7 @@ func readHelperReady(t *testing.T, s *stdioConn) {
 	}
 }
 
-func TestStdioCloseAndCancellationUnblockPipesAndReap(t *testing.T) {
+func TestStdioCloseOrCancellation__UnblocksPipesAndReapsChild(t *testing.T) {
 	for _, how := range []string{"Close", "context cancellation"} {
 		t.Run(how, func(t *testing.T) {
 			s, cancel := helperStdio(t, "hold")
@@ -115,7 +115,7 @@ func TestStdioCloseAndCancellationUnblockPipesAndReap(t *testing.T) {
 	}
 }
 
-func TestStdioHalfCloseDrainsOutputAfterProcessExit(t *testing.T) {
+func TestStdioCloseWriteAfterChildExit__DrainsBufferedStdout(t *testing.T) {
 	s, _ := helperStdio(t, "echo")
 	const payload = "final daemon response"
 	if _, err := io.WriteString(s, payload); err != nil {
@@ -140,7 +140,7 @@ type rpcNopWriteCloser struct{ io.Writer }
 
 func (rpcNopWriteCloser) Close() error { return nil }
 
-func TestStdioUnsupportedDeadlinesReturnErrors(t *testing.T) {
+func TestStdioWithoutDeadlineSupport__ReturnsUnsupportedErrors(t *testing.T) {
 	s := &stdioConn{r: io.NopCloser(strings.NewReader("")), w: rpcNopWriteCloser{io.Discard}}
 	for _, set := range []func(time.Time) error{s.SetReadDeadline, s.SetWriteDeadline, s.SetDeadline} {
 		if err := set(time.Now()); !errors.Is(err, errors.ErrUnsupported) {
@@ -149,7 +149,7 @@ func TestStdioUnsupportedDeadlinesReturnErrors(t *testing.T) {
 	}
 }
 
-func TestStdioPipeDeadlinesAreEnforced(t *testing.T) {
+func TestStdioExpiredDeadlines__ReturnDeadlineExceeded(t *testing.T) {
 	s, _ := helperStdio(t, "hold")
 	readHelperReady(t, s)
 	past := time.Now().Add(-time.Second)
@@ -170,7 +170,7 @@ func TestStdioPipeDeadlinesAreEnforced(t *testing.T) {
 	}
 }
 
-func TestDialContextAlreadyCanceled(t *testing.T) {
+func TestDialWithCanceledContext__ReturnsNilConnAndCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	conn, err := (Target{Command: []string{"must-not-be-started"}}).DialContext(ctx)

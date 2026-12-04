@@ -25,7 +25,7 @@ func (s staticLocal) IsLocal(p string) bool {
 func (s staticLocal) Writable(string) bool { return true }
 func (s staticLocal) Roots() []string      { return append([]string(nil), s.roots...) }
 
-func TestDynamicLocalRefreshInstallsLateTree(t *testing.T) {
+func TestRefreshForConfiguredGlobWithMissingDir__InstallsTreeWithoutCreatingHostDir(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	if err := os.MkdirAll(filepath.Join(env, "task"), 0o755); err != nil {
@@ -70,7 +70,7 @@ func TestDynamicLocalRefreshInstallsLateTree(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalInstallsLateDirectoryAfterMount(t *testing.T) {
+func TestRefreshForLateOrdinaryDirectory__InstallsTree(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	if err := os.MkdirAll(env, 0o755); err != nil {
@@ -105,7 +105,7 @@ func TestDynamicLocalInstallsLateDirectoryAfterMount(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalAliasChangeCannotMoveValidatedBoundary(t *testing.T) {
+func TestAnchorAliasRetargetAfterValidation__KeepsOriginalAuthorizedTree(t *testing.T) {
 	base := t.TempDir()
 	authorized := filepath.Join(base, "authorized")
 	outside := filepath.Join(base, "outside")
@@ -170,7 +170,7 @@ func TestDynamicLocalAliasChangeCannotMoveValidatedBoundary(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalRefreshDisabled(t *testing.T) {
+func TestRefreshWithDynamicRefreshDisabled__InstallsNothingAndStaysRemote(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	home := filepath.Join(env, "task", "codex-home")
@@ -196,7 +196,7 @@ func TestDynamicLocalRefreshDisabled(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalReadOnlyWins(t *testing.T) {
+func TestOverlappingDynamicRules__ReadOnlyRuleWins(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	home := filepath.Join(env, "task", "codex-home")
@@ -228,7 +228,7 @@ func TestDynamicLocalReadOnlyWins(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalLookupDoesNotCreateMissingDir(t *testing.T) {
+func TestLookupForMissingDynamicDirectory__ReturnsENOENTWithoutCreatingHostDir(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	if err := os.MkdirAll(filepath.Join(env, "task"), 0o755); err != nil {
@@ -253,7 +253,7 @@ func TestDynamicLocalLookupDoesNotCreateMissingDir(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalMkdirUsesRequestMode(t *testing.T) {
+func TestMkdirOfDynamicRoot__UsesRequestMode(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	if err := os.MkdirAll(filepath.Join(env, "task"), 0o755); err != nil {
@@ -281,7 +281,7 @@ func TestDynamicLocalMkdirUsesRequestMode(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalMkdirExistingIsEEXIST(t *testing.T) {
+func TestMkdirOfExistingDynamicRoot__ReturnsEEXIST(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	home := filepath.Join(env, "task", "codex-home")
@@ -302,7 +302,7 @@ func TestDynamicLocalMkdirExistingIsEEXIST(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalRejectsSymlinkOutsideAnchor(t *testing.T) {
+func TestDynamicMatchSymlinkedOutsideAnchor__RefreshFailsAndLeavesOutsideUntouched(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	outside := filepath.Join(base, "outside")
@@ -330,7 +330,7 @@ func TestDynamicLocalRejectsSymlinkOutsideAnchor(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalResolvesConfiguredAnchorButNotSuffix(t *testing.T) {
+func TestConfiguredSymlinkedAnchor__RefreshesAndRoutesHost(t *testing.T) {
 	base := t.TempDir()
 	realEnv := filepath.Join(base, "real-env")
 	linkEnv := filepath.Join(base, "env")
@@ -361,7 +361,7 @@ func TestDynamicLocalResolvesConfiguredAnchorButNotSuffix(t *testing.T) {
 	}
 }
 
-func TestDynamicLocalRenameConcurrentWithRefresh(t *testing.T) {
+func TestRenameDuringConcurrentRefresh__SucceedsRepeatedly(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	taskDir := filepath.Join(env, "task")
@@ -403,7 +403,7 @@ func TestDynamicLocalRenameConcurrentWithRefresh(t *testing.T) {
 // The daemon's same-named tree is the wrong content, so serving it would move
 // the name to the other side; the zero cache timeout must also let a late
 // anchor be re-evaluated on the next lookup.
-func TestDynamicLocalMissingAnchorStaysLocal(t *testing.T) {
+func TestDynamicMatchWithMissingAnchor__StaysLocalAndRechecksLater(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	if err := os.MkdirAll(env, 0o755); err != nil {
@@ -446,7 +446,7 @@ func TestDynamicLocalMissingAnchorStaysLocal(t *testing.T) {
 // Every create walks the missing suffix through ensureParent. The walk rebinds
 // its descriptor, so the final one has to be released on every exit path; a
 // leak would accumulate until the session hits EMFILE.
-func TestDynamicLocalCreateReleasesParentDescriptors(t *testing.T) {
+func TestRepeatedLocalCreate__ReleasesParentDescriptors(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	home := filepath.Join(env, "task", "codex-home")
@@ -480,7 +480,7 @@ func TestDynamicLocalCreateReleasesParentDescriptors(t *testing.T) {
 // The permission of a published tree is fixed by the rule that selected it. A
 // second install of the same prefix must not rewrite the field a concurrent
 // reader may already hold through route().
-func TestDynamicLocalSamePrefixConcurrentInstall(t *testing.T) {
+func TestConcurrentRefreshAndCreateOnSamePrefix__CompletesWithoutFailure(t *testing.T) {
 	base := t.TempDir()
 	env := filepath.Join(base, "env")
 	home := filepath.Join(env, "task", "codex-home")

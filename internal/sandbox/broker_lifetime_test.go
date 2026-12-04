@@ -144,7 +144,7 @@ func readRelayMessage(t *testing.T, conn net.Conn, want string) {
 	}
 }
 
-func TestBrokerCloseReleasesStalledRelay(t *testing.T) {
+func TestBrokerCloseWithStalledRelay__ReleasesPeersAndListener(t *testing.T) {
 	upstream, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	up := noticeRelayConn(upstream)
@@ -175,7 +175,7 @@ func TestBrokerCloseReleasesStalledRelay(t *testing.T) {
 	closeBrokerWithin(t, b)
 }
 
-func TestBrokerCloseCancelsDial(t *testing.T) {
+func TestBrokerCloseDuringDial__CancelsDialAndClosesClient(t *testing.T) {
 	started := make(chan struct{})
 	canceled := make(chan error, 1)
 	b, listener := newPipeRelay(t, func(ctx context.Context) (net.Conn, error) {
@@ -195,7 +195,7 @@ func TestBrokerCloseCancelsDial(t *testing.T) {
 	expectRelayPeerClosed(t, client)
 }
 
-func TestBrokerClosesUpstreamReturnedDuringShutdown(t *testing.T) {
+func TestBrokerShutdownWithLateUpstream__ClosesBothPeers(t *testing.T) {
 	upstream, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	started := make(chan struct{})
@@ -220,7 +220,7 @@ type relayReadErrorConn struct {
 
 func (c relayReadErrorConn) Read([]byte) (int, error) { return 0, c.err }
 
-func TestBrokerRelayErrorClosesBothDirections(t *testing.T) {
+func TestBrokerRelayReadError__ClosesBothPeers(t *testing.T) {
 	upstream, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	b, listener := newPipeRelay(t, func(context.Context) (net.Conn, error) {
@@ -266,7 +266,7 @@ func (c *gatedReplyConn) Write([]byte) (int, error) {
 // A frame the sandbox sends late must not close the sandbox side of the relay:
 // the daemon already wrote the final frame of the session, and the other
 // direction still has to deliver it.
-func TestBrokerKeepsDaemonReplyWhenClientWriteFails(t *testing.T) {
+func TestBrokerClientWriteFailure__StillDeliversDaemonReply(t *testing.T) {
 	upstream, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	gated := &gatedReplyConn{Conn: upstream, reply: make(chan struct{}), writeSeen: make(chan struct{})}
@@ -304,7 +304,7 @@ func (c relayClientReadErrorConn) Read([]byte) (int, error) { return 0, c.err }
 
 // A sandbox connection that fails must still stop the daemon side: the daemon
 // has to learn that the session is over instead of running alone.
-func TestBrokerClientFailureStopsDaemon(t *testing.T) {
+func TestBrokerClientReadFailure__ClosesDaemonPeer(t *testing.T) {
 	upstream, daemon := net.Pipe()
 	t.Cleanup(func() { daemon.Close() })
 	b, listener := newPipeRelay(t, func(context.Context) (net.Conn, error) { return upstream, nil })
@@ -315,7 +315,7 @@ func TestBrokerClientFailureStopsDaemon(t *testing.T) {
 	closeBrokerWithin(t, b)
 }
 
-func TestBrokerKeepsSimultaneousClientsSeparate(t *testing.T) {
+func TestBrokerWithTwoClients__KeepsRelaysSeparate(t *testing.T) {
 	type upstreamPair struct {
 		daemon net.Conn
 		conn   *relayNoticeConn
@@ -370,7 +370,7 @@ func TestBrokerKeepsSimultaneousClientsSeparate(t *testing.T) {
 	expectRelayPeerClosed(t, secondUp.daemon)
 }
 
-func TestBrokerHalfClosePreservesFinalReply(t *testing.T) {
+func TestBrokerHalfClosedClient__ReceivesFinalReply(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	upstream, err := net.Listen("unix", filepath.Join(dir, "up.sock"))
 	if err != nil {

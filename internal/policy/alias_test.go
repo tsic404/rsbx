@@ -9,7 +9,7 @@ import (
 // An allowlisted alias must expose the file the kernel actually loads: a
 // distribution that keeps /bin/sh as a symlink to dash would otherwise leave
 // the entry unexecutable behind Landlock.
-func TestExecPathsResolveAliases(t *testing.T) {
+func TestExecPathsForAllowlistedSymlink__IncludesAliasAndTargetButNotDirectory(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "dash-1.0")
 	link := filepath.Join(dir, "sh")
@@ -48,7 +48,7 @@ func TestExecPathsResolveAliases(t *testing.T) {
 }
 
 // Directory rules enumerate only concrete executable files at construction.
-func TestExecPathsSnapshotDirectoryRules(t *testing.T) {
+func TestExecPathsForDirectoryRule__SnapshotsExistingExecutablesOnly(t *testing.T) {
 	dir := t.TempDir()
 	executable := filepath.Join(dir, "tool")
 	if err := os.WriteFile(executable, []byte("program"), 0o755); err != nil {
@@ -77,7 +77,7 @@ func TestExecPathsSnapshotDirectoryRules(t *testing.T) {
 
 // IsAliasTarget answers for the real file behind an allowlisted alias even
 // though the alias is the configured name.
-func TestIsAliasTarget(t *testing.T) {
+func TestIsAliasTargetForAllowlistedSymlink__RecognizesOnlyRealTarget(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "realbin")
 	link := filepath.Join(dir, "alias")

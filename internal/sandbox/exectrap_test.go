@@ -27,7 +27,7 @@ func assetFor(t *testing.T, path, kind string) execAsset {
 // nothing else — runtime assets are executable (Landlock) but never a user's
 // local program, and a path that merely shares a directory with an allowed
 // program stays remote.
-func TestExecPolicyLocalSplit(t *testing.T) {
+func TestExecPolicyLocalAllowlist__SplitsLocalFromRuntime(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "tool")
 	interpreter := filepath.Join(dir, "python3")
@@ -84,7 +84,7 @@ func TestExecPolicyLocalSplit(t *testing.T) {
 
 // Script metadata is only valid when it names a pinned policy asset; a chain
 // attached to a missing or non-policy path must fail closed.
-func TestScriptMetadataRequiresPinnedAssets(t *testing.T) {
+func TestScriptMetadataWithUnpinnedAsset__IsRejected(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "tool")
 	interpreter := filepath.Join(dir, "python3")
@@ -119,7 +119,7 @@ func TestScriptMetadataRequiresPinnedAssets(t *testing.T) {
 // Kernel script recursion prepends only a small interpreter prefix. The
 // pinned plan must reproduce that argv shape, including literal spellings,
 // and reject a kernel argv that drops or reorders the user's arguments.
-func TestScriptPlanFollowsKernelRecursion(t *testing.T) {
+func TestScriptPlanKernelRecursion__MatchesExactArgv(t *testing.T) {
 	p := &execPolicy{
 		paths: map[string]execAsset{
 			"/p/tool":      {Path: "/p/tool", Kind: "local", Dev: 1, Ino: 1},
@@ -162,7 +162,7 @@ func TestScriptPlanFollowsKernelRecursion(t *testing.T) {
 
 // An env-shebang chain adds one exact env command hop after the kernel loads
 // the script; the one-shot permit must match exactly that committed shape.
-func TestScriptPlanEnvTransition(t *testing.T) {
+func TestScriptPlanEnvChain__PermitsExactEnvArgv(t *testing.T) {
 	p := &execPolicy{
 		paths: map[string]execAsset{
 			"/p/tool":   {Path: "/p/tool", Kind: "local", Dev: 1, Ino: 1},
@@ -193,7 +193,7 @@ func TestScriptPlanEnvTransition(t *testing.T) {
 
 // The gateway path the supervisor substitutes must be the reserved helper
 // path, not anything the tracee can name.
-func TestGatewayIsReservedHelper(t *testing.T) {
+func TestGatewayPath__IsReservedHelper(t *testing.T) {
 	if !strings.HasPrefix(TrampolinePath, HelperDir+"/") {
 		t.Errorf("gateway %s is not under the bound helper dir %s", TrampolinePath, HelperDir)
 	}

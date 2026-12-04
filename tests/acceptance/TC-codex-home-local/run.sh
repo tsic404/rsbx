@@ -10,8 +10,8 @@
 # The glob is expanded again when the session's workspace is attached, before
 # the daemon initializes that workspace and before the mount exists. The same
 # frozen set is then used for validation, initialization and the mount.
-# `TestSessionPathsExpandAfterPrepareWithWorkspace` fails without that refresh;
-# `TestFrozenSessionPathsIgnoreLaterGlobMatches` fails if allocation expands
+# `TestSetWorkspaceAfterPrepare__ExpandsGlobPaths` fails without that refresh;
+# `TestFrozenSessionPaths__IgnoreLaterGlobMatches` fails if allocation expands
 # the rules again after the workspace was validated. This carrier judges the
 # end-to-end composition of the two trees in one session.
 #
@@ -41,7 +41,7 @@ cfg=$(acc_config codexhome '["/bin/bash"]' '["'"$ENV_ROOT"'/*/*/codex-home"]' /b
 # The local home is created on this machine before the session starts. The
 # remote workdir is the same session's workspace, created on the daemon before
 # the agent starts, exactly as multica prepares a task before it spawns it.
-# `TestSessionPathsExpandAfterPrepareWithWorkspace` creates the same directory
+# `TestSetWorkspaceAfterPrepare__ExpandsGlobPaths` creates the same directory
 # after Prepare in-process and fails without the session refresh.
 acc_exec "mkdir -p $(printf '%q' "$HOME_DIR")"
 docker exec --user 0 "$ACC_DAEMON" /bin/sh -c \

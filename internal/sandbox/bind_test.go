@@ -35,7 +35,7 @@ func planFor(t *testing.T, dir string, allow []string, localTrees []string) *Pla
 // The layout must reserve every internal bind target as synthetic. The
 // launcher creates these itself; if FUSE forwarded one to the daemon it would
 // materialise a stray file or directory in the daemon tree.
-func TestReservedPathsAreSynthetic(t *testing.T) {
+func TestReservedInternalPaths__AreSyntheticMounts(t *testing.T) {
 	plan := planFor(t, tempDirOutsideTmp(t), []string{"/bin/sh"}, nil)
 	lay := plan.Layout()
 	synthetic := map[string]bool{}
@@ -56,7 +56,7 @@ func TestReservedPathsAreSynthetic(t *testing.T) {
 
 // The broker directory is the only host directory the launcher binds. Nothing
 // else may appear as a host passthrough that the policy did not grant.
-func TestOnlyBrokerIsHostBound(t *testing.T) {
+func TestLocalTreeLayout__HostBindsOnlyBrokerDir(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	plan := planFor(t, dir, []string{"/bin/sh"}, []string{dir})
 	lay := plan.Layout()
@@ -89,7 +89,7 @@ func isAncestorOf(dir string, roots []string) bool {
 // never carry host credentials: the daemon transport is dialled by the broker
 // outside the root, so the spec has no socket path, no ssh command and no
 // environment of its own beyond what the entry already has.
-func TestLaunchSpecCarriesNoDaemonTransport(t *testing.T) {
+func TestLaunchSpecWithSSHDaemon__CarriesNoTrampolineEnv(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	cfg := config.Default()
 	cfg.Daemon.Transport = "ssh"
@@ -124,7 +124,7 @@ func TestLaunchSpecCarriesNoDaemonTransport(t *testing.T) {
 // launcher: the reserved mount points are synthetic, so a cwd inside one has
 // no meaning in the view and the entry starts at / instead. /tmp is daemon
 // content rather than a reserved path, so a cwd there remains valid.
-func TestReservedCwdIsNotCarried(t *testing.T) {
+func TestReservedCwdLaunchSpec__FallsBackToReachableDir(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	plan := planFor(t, dir, []string{"/bin/sh"}, []string{dir})
 	b, err := newBroker(plan.Target, filepath.Join(dir, "broker"))

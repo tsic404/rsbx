@@ -10,14 +10,14 @@
 #   c. the daemon's own CheckStart refuses a missing start directory instead
 #      of silently switching to another one.
 #
-# (b) is carried by `TestCwdValidationNoFallback` in internal/daemon: it drives
+# (b) is carried by `TestExecWithMissingCwd__ReturnsErrorFrameAnd127` in internal/daemon: it drives
 # the daemon's own resolveCwd over a pipe and asserts TErr plus status 127 for
 # a missing directory, which is the same decision this carrier would exercise
 # through a container. Keeping both would give one criterion two definitions
 # that can drift apart.
 #
-# (c) is carried by `TestEnsureRefusesMissingStartDirectory` in
-# internal/workspace and `TestWorkspaceBecomesSessionStartDir` in
+# (c) is carried by `TestEnsureMissingStartDirectory__RefusesWithoutCreatingIt` in
+# internal/workspace and `TestSetWorkspace__BecomesStartDir` in
 # internal/sandbox: together they prove the session's start directory is the
 # daemon path and that its absence is refused through the daemon's own channel.
 # The remaining two checks here are the ones a unit test cannot express: a real

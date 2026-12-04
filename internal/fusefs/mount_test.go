@@ -177,7 +177,7 @@ func inView(mnt, hostPath string) string {
 // inode the kernel resolved before the rename, so the rename has to repoint it
 // at the destination. Getting this wrong made every atomic write fail with
 // ENOENT, which is how careful programs write their state.
-func TestAtomicWriteThroughMount(t *testing.T) {
+func TestTempWriteThenRenameThroughMount__ServesPayloadOnHost(t *testing.T) {
 	mnt, tree := mounted(t)
 	tmp := inView(mnt, filepath.Join(tree, ".f.tmp"))
 	final := inView(mnt, filepath.Join(tree, "f.jsonl"))
@@ -211,7 +211,7 @@ func TestAtomicWriteThroughMount(t *testing.T) {
 // SQLite and every editor that writes then flushes calls fsync. Without an
 // implementation the kernel answers EOPNOTSUPP, which programs report as
 // "EIO: i/o error, write" and retry forever.
-func TestFsyncThroughMount(t *testing.T) {
+func TestFsyncThroughMount__Succeeds(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "db.sqlite"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
@@ -230,7 +230,7 @@ func TestFsyncThroughMount(t *testing.T) {
 // Agents append to their logs and transcripts. The kernel issues those writes on
 // an O_APPEND file, and Go rejects WriteAt for such a file, so the handle has to
 // write through Write.
-func TestAppendThroughMount(t *testing.T) {
+func TestAppendThroughMount__PreservesAllLines(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "log.txt"))
 	for _, line := range []string{"one\n", "two\n", "three\n"} {
@@ -257,7 +257,7 @@ func TestAppendThroughMount(t *testing.T) {
 
 // A local tree is local because the bytes land on this machine's filesystem. The
 // read happens on the host path, which the mount does not shadow.
-func TestLocalWriteReachesHost(t *testing.T) {
+func TestWriteThroughMountInLocalTree__LandsOnHost(t *testing.T) {
 	mnt, tree := mounted(t)
 	if err := os.WriteFile(inView(mnt, filepath.Join(tree, "a.txt")), []byte("hello"), 0o644); err != nil {
 		t.Fatalf("create through mount: %v", err)
@@ -274,7 +274,7 @@ func TestLocalWriteReachesHost(t *testing.T) {
 // Deleting and re-creating the same name must work: a stale negative or positive
 // dentry here would make a build tool see a file that is gone, or miss one that
 // came back.
-func TestUnlinkThenCreateThroughMount(t *testing.T) {
+func TestUnlinkThenRecreateThroughMount__HostSeesGoneThenSecond(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "f.txt"))
 	if err := os.WriteFile(p, []byte("first"), 0o644); err != nil {
@@ -303,7 +303,7 @@ var _ = unix.ENOENT
 // A file created with O_CREAT on an existing name must not be cleared. The
 // create path used to write an empty body to the daemon before anything had
 // read the old one, which turned "open a database" into "lose the database".
-func TestCreateDoesNotTruncateExisting(t *testing.T) {
+func TestCreateOnExistingFile__KeepsContentUntilTruncated(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "keep.txt"))
 	if err := os.WriteFile(p, []byte("original"), 0o644); err != nil {
@@ -335,7 +335,7 @@ func TestCreateDoesNotTruncateExisting(t *testing.T) {
 // A file that is written and then read through the same descriptor has to
 // return what was written. A write handle with no local file used to answer
 // empty on every read, which a database reports as corruption.
-func TestReadAfterWriteSameHandle(t *testing.T) {
+func TestReadAfterWriteSameHandle__ReturnsWrittenBytes(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "rw.txt"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
@@ -359,7 +359,7 @@ func TestReadAfterWriteSameHandle(t *testing.T) {
 // Renaming a directory moves every name under it. An open of the new path
 // resolves to inodes created under the old one, so their paths have to move
 // too — otherwise the whole subtree answers ENOENT after a rename.
-func TestRenameDirectoryMovesChildren(t *testing.T) {
+func TestRenameDirectory__ServesChildrenAtNewPath(t *testing.T) {
 	mnt, tree := mounted(t)
 	oldDir := inView(mnt, filepath.Join(tree, "before"))
 	newDir := inView(mnt, filepath.Join(tree, "after"))
@@ -388,7 +388,7 @@ func TestRenameDirectoryMovesChildren(t *testing.T) {
 // Unlinking one name of a hard-linked file must leave the others readable. Both
 // names share an inode, and that inode carries one path; if it keeps pointing at
 // the removed name, the survivor lists fine and cannot be opened.
-func TestUnlinkOneHardLinkLeavesTheOtherReadable(t *testing.T) {
+func TestUnlinkOneHardLink__LeavesSurvivorReadable(t *testing.T) {
 	mnt, tree := mounted(t)
 	a := inView(mnt, filepath.Join(tree, "one.txt"))
 	b := inView(mnt, filepath.Join(tree, "two.txt"))
@@ -412,7 +412,7 @@ func TestUnlinkOneHardLinkLeavesTheOtherReadable(t *testing.T) {
 
 // chmod and utimes arrive through the same call as truncate. Answering success
 // without applying them makes a program believe it changed something it did not.
-func TestSetattrAppliesModeAndTimes(t *testing.T) {
+func TestSetattrThroughMount__AppliesModeAndMtime(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "meta.txt"))
 	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
@@ -438,7 +438,7 @@ func TestSetattrAppliesModeAndTimes(t *testing.T) {
 }
 
 // Symlinks and hard links are ordinary things a build tree contains.
-func TestSymlinkAndHardLink(t *testing.T) {
+func TestSymlinkAndHardLinkThroughMount__ShareTargetContentAndInode(t *testing.T) {
 	mnt, tree := mounted(t)
 	target := inView(mnt, filepath.Join(tree, "target.txt"))
 	if err := os.WriteFile(target, []byte("body"), 0o644); err != nil {
@@ -472,7 +472,7 @@ func TestSymlinkAndHardLink(t *testing.T) {
 }
 
 // rmdir removes the directory; unlink must not recurse into it.
-func TestRmdirAndUnlinkAreDistinct(t *testing.T) {
+func TestRmdirNonEmptyThroughMount__FailsWithoutDeletingContents(t *testing.T) {
 	mnt, tree := mounted(t)
 	dir := inView(mnt, filepath.Join(tree, "gone"))
 	if err := os.MkdirAll(filepath.Join(dir, "inner"), 0o755); err != nil {
@@ -498,7 +498,7 @@ func TestRmdirAndUnlinkAreDistinct(t *testing.T) {
 
 // A stat taken before and after reading a file has to agree, or tar reports
 // "file changed as we read it" and refuses to archive it.
-func TestStatIsStableAcrossRead(t *testing.T) {
+func TestStatAcrossReadThroughMount__ReportsStableSizeAndMtime(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "stable.txt"))
 	if err := os.WriteFile(p, []byte("hello"), 0o644); err != nil {
@@ -537,7 +537,7 @@ func TestStatIsStableAcrossRead(t *testing.T) {
 // the same name replaces the file, and the holder must not start seeing the new
 // content, still less nothing at all. Log rotation, `git`'s object check and
 // every editor's "save" rely on this.
-func TestOpenHandleKeepsItsContent(t *testing.T) {
+func TestOpenHandleAfterEditorStyleRename__KeepsOldContent(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "held.txt"))
 	if err := os.WriteFile(p, []byte("original"), 0o644); err != nil {
@@ -575,7 +575,7 @@ func TestOpenHandleKeepsItsContent(t *testing.T) {
 
 // A descriptor whose name is removed keeps working, and the name stays gone.
 // Scratch files are made this way: create, unlink, keep writing.
-func TestWriteThroughRemovedNameDoesNotResurrectIt(t *testing.T) {
+func TestWriteThroughUnlinkedHandle__DoesNotRecreateName(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "scratch"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
@@ -601,7 +601,7 @@ func TestWriteThroughRemovedNameDoesNotResurrectIt(t *testing.T) {
 // since the open, and reporting the new size while Read serves the old bytes is
 // a lie — impossible on a local filesystem, and it corrupts any program that
 // sizes its buffer from a stat.
-func TestHandleStatMatchesItsContent(t *testing.T) {
+func TestHandleStatAfterRename__MatchesSnapshotBytes(t *testing.T) {
 	mnt, tree := mounted(t)
 	p := inView(mnt, filepath.Join(tree, "snap.txt"))
 	if err := os.WriteFile(p, []byte("gen1-abcdefgh"), 0o644); err != nil {
@@ -644,7 +644,7 @@ func TestHandleStatMatchesItsContent(t *testing.T) {
 // `End == LLONG_MAX`). Turning that into a length must not overflow: a
 // negative length makes fcntl answer EINVAL and a session that only wanted a
 // session lock cannot start.
-func TestWholeFileRecordLockThroughMount(t *testing.T) {
+func TestWholeFileRecordLockThroughMount__AcceptsWholePartialAndFlockForms(t *testing.T) {
 	mnt, tree := mountedWith(t, fuse.MountOptions{
 		FsName: "rsbx-lock-test", DisableSplice: true,
 		// The production mount negotiates lock forwarding; without it the
@@ -772,7 +772,7 @@ func startWholeFileLockHolder(t *testing.T, path string) {
 // anything beyond it, so the reply's end-of-file spelling has to be the kernel's
 // own maximum. An unlocked answer bypasses that check, which is why only a real
 // second holder exercises this path.
-func TestConflictingWholeFileRecordLockThroughMount(t *testing.T) {
+func TestConflictingWholeFileLockThroughMount__ReportsEndOfFileConflict(t *testing.T) {
 	mnt, tree := mountedWith(t, fuse.MountOptions{
 		FsName: "rsbx-lock-conflict", DisableSplice: true,
 		EnableLocks: true,
@@ -808,7 +808,7 @@ func TestConflictingWholeFileRecordLockThroughMount(t *testing.T) {
 // A local tree's open, stat and close are host syscalls. They must not produce
 // a daemon request, which is the whole reason a task's codex home is declared
 // local: the bytes are this machine's, so no round trip is needed to answer.
-func TestLocalTreeAccessAsksDaemonNothing(t *testing.T) {
+func TestLocalTreeStatOpenReadClose__AsksDaemonNothing(t *testing.T) {
 	mnt, tree, remote := mountedWithRemote(t, fuse.MountOptions{FsName: "rsbx-local-only", DisableSplice: true})
 	if err := os.MkdirAll(filepath.Join(tree, "sessions"), 0o755); err != nil {
 		t.Fatal(err)

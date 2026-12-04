@@ -121,7 +121,7 @@ func secondClient(root string) func(op func(*fsremote.Server)) {
 // A rename must not change what an open descriptor reads: the daemon's handle
 // carries the inode, not the name. Before the handle backend an open remote
 // fd kept reading (or re-deriving) the old path and lost the file.
-func TestRemoteRenameKeepsOpenDescriptor(t *testing.T) {
+func TestRemoteRenameWithOpenDescriptor__KeepsBytesAndRemovesOldName(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "gen1.txt"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
@@ -155,7 +155,7 @@ func TestRemoteRenameKeepsOpenDescriptor(t *testing.T) {
 
 // The old fd must keep its own bytes after the name is replaced, and the
 // replacement must not be corrupted by writes through the old descriptor.
-func TestRemoteReplacementDoesNotCorruptOldDescriptor(t *testing.T) {
+func TestRemoteReplacement__KeepsOldDescriptorBytesAndNewNameContent(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "state.txt"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
@@ -186,7 +186,7 @@ func TestRemoteReplacementDoesNotCorruptOldDescriptor(t *testing.T) {
 
 // Appending through a descriptor whose name was removed must not resurrect the
 // name, and the bytes must still land in the (now anonymous) inode.
-func TestRemoteAppendAfterUnlinkDoesNotResurrectName(t *testing.T) {
+func TestRemoteAppendAfterUnlink__DoesNotResurrectName(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "scratch.log"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
@@ -210,7 +210,7 @@ func TestRemoteAppendAfterUnlinkDoesNotResurrectName(t *testing.T) {
 
 // A write and a read through the same descriptor must agree, without a flush
 // or a reopen: this is what a database does between transactions.
-func TestRemoteReadAfterWriteSameDescriptor(t *testing.T) {
+func TestRemoteReadAfterWriteSameDescriptor__ReturnsWrittenBytes(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "db.dat"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
@@ -233,7 +233,7 @@ func TestRemoteReadAfterWriteSameDescriptor(t *testing.T) {
 
 // A writer outside this mount — a native process or another client — writes in
 // place; the next read through an existing descriptor here must see it.
-func TestRemoteExternalWriterIsVisibleToOpenDescriptor(t *testing.T) {
+func TestRemoteExternalInPlaceWrite__IsVisibleToOpenDescriptor(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "shared.txt"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
@@ -266,7 +266,7 @@ func TestRemoteExternalWriterIsVisibleToOpenDescriptor(t *testing.T) {
 
 // The daemon opens the file with O_CREAT and the caller's exact mode, so 0600
 // stays 0600 and 0700 stays 0700; a umask on the client side never inflates it.
-func TestRemoteCreateMode0600AndMkdir0700(t *testing.T) {
+func TestRemoteCreateAndMkdir__KeepExactRequestedModes(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "secret.dat"))
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE, 0o600)
@@ -300,7 +300,7 @@ func TestRemoteCreateMode0600AndMkdir0700(t *testing.T) {
 // for is what the inode must carry. Sending the permission bits in the wrong
 // wire field applied chmod(0), so the daemon inode was 0000 and every later
 // exec answered EACCES even though install succeeded.
-func TestRemoteFchmodThroughDescriptorKeepsExecutableMode(t *testing.T) {
+func TestRemoteFchmodThroughDescriptor__KeepsExecutableModeOnDaemon(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "proj", "remote-native"))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -348,7 +348,7 @@ func TestRemoteFchmodThroughDescriptorKeepsExecutableMode(t *testing.T) {
 
 // A utimensat with UTIME_OMIT on one side must leave that side alone, down to
 // its nanoseconds — not overwrite it with "now".
-func TestRemoteUtimesOmitPreservesExistingSide(t *testing.T) {
+func TestRemoteSetattrTimes__PreserveRequestedNanoseconds(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "stamp.txt"))
 	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
@@ -388,7 +388,7 @@ func TestRemoteUtimesOmitPreservesExistingSide(t *testing.T) {
 // A failing metadata mutation must report the daemon's numeric errno, not a
 // generic EIO string-mapped guess. fchmod on a descriptor whose file was
 // removed answers EBADF/ENOENT from the daemon, which must surface as-is.
-func TestRemoteNumericErrnoPropagates(t *testing.T) {
+func TestRemoteChmodMissingPath__ReturnsENOENT(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "gone.txt"))
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
@@ -409,7 +409,7 @@ func TestRemoteNumericErrnoPropagates(t *testing.T) {
 // Byte-range locks are arbitrated by the daemon's own kernel locks, so two
 // independent clients of the same file conflict. Two lock tables would both
 // believe they held the range.
-func TestRemoteCrossClientLockExclusion(t *testing.T) {
+func TestRemoteCrossClientLock__SecondClientGetsEAGAIN(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	p := inView(mnt, filepath.Join(root, "locked.db"))
 	f1, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
@@ -453,7 +453,7 @@ func TestRemoteCrossClientLockExclusion(t *testing.T) {
 
 // fsync of a directory handle goes to the daemon like a file fsync and must
 // succeed, not answer EBADF or ENOTSUP.
-func TestRemoteDirFsyncThroughMount(t *testing.T) {
+func TestRemoteDirectoryFsyncThroughMount__Succeeds(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	if err := os.Mkdir(inView(mnt, filepath.Join(root, "d")), 0o755); err != nil {
 		t.Fatal(err)
@@ -473,7 +473,7 @@ func TestRemoteDirFsyncThroughMount(t *testing.T) {
 // spells "to the end of the file" with the protocol maximum. A conflicting
 // whole-file query has to reach the kernel as OFFSET_MAX, so this exercises the
 // remote reply path through a real mount, not just the daemon's handler.
-func TestRemoteConflictingWholeFileGetlkThroughMount(t *testing.T) {
+func TestRemoteConflictingWholeFileGetlk__ReportsStartZeroEndOfFile(t *testing.T) {
 	mnt, root, _ := remoteMount(t)
 	host := filepath.Join(root, "held.lock")
 	if err := os.WriteFile(host, []byte("database"), 0o600); err != nil {

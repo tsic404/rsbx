@@ -59,7 +59,7 @@ func testCertificate(t *testing.T) (certPath, keyPath string) {
 // A client that verifies the server with no trust anchor is a configuration
 // error, not a connect-time certificate failure: it must be refused while the
 // transport is built.
-func TestClientTLSWithoutCAIsRefused(t *testing.T) {
+func TestClientTLSWithoutCA__IsRefused(t *testing.T) {
 	config, err := TLSConfig("", "", "", "daemon", false, false)
 	if err == nil {
 		t.Fatalf("client TLS with no CA produced a config: %+v", config)
@@ -71,7 +71,7 @@ func TestClientTLSWithoutCAIsRefused(t *testing.T) {
 
 // tls_skip_verify is the explicit local-test escape hatch: no CA is required,
 // and the config must actually say verification is off.
-func TestClientTLSWithoutCAWithSkipVerifyIsAllowed(t *testing.T) {
+func TestClientTLSWithoutCAWithSkipVerify__AllowedWithoutRootCAs(t *testing.T) {
 	config, err := TLSConfig("", "", "", "daemon", false, true)
 	if err != nil {
 		t.Fatalf("skip-verify client was refused: %v", err)
@@ -84,7 +84,7 @@ func TestClientTLSWithoutCAWithSkipVerifyIsAllowed(t *testing.T) {
 	}
 }
 
-func TestClientTLSWithCAVerifies(t *testing.T) {
+func TestClientTLSWithCA__VerifiesWithConfiguredRootPool(t *testing.T) {
 	certPath, _ := testCertificate(t)
 	config, err := TLSConfig(certPath, "", "", "daemon", false, false)
 	if err != nil {
@@ -98,20 +98,20 @@ func TestClientTLSWithCAVerifies(t *testing.T) {
 	}
 }
 
-func TestClientTLSRejectsSkipVerifyTogetherWithCA(t *testing.T) {
+func TestClientTLSWithSkipVerifyAndCA__ReturnsError(t *testing.T) {
 	certPath, _ := testCertificate(t)
 	if _, err := TLSConfig(certPath, "", "", "daemon", false, true); err == nil {
 		t.Fatal("skip-verify with a CA was accepted: the two settings contradict each other")
 	}
 }
 
-func TestServerTLSRequiresClientCA(t *testing.T) {
+func TestServerTLSWithoutClientCA__ReturnsError(t *testing.T) {
 	if _, err := TLSConfig("", "", "", "", true, false); err == nil || !strings.Contains(err.Error(), "client CA") {
 		t.Fatalf("server TLS without a client CA was accepted: %v", err)
 	}
 }
 
-func TestServerTLSRequiresMutualVerification(t *testing.T) {
+func TestServerTLSWithClientCA__RequiresAndVerifiesClientCert(t *testing.T) {
 	certPath, keyPath := testCertificate(t)
 	config, err := TLSConfig(certPath, certPath, keyPath, "", true, false)
 	if err != nil {
@@ -125,14 +125,14 @@ func TestServerTLSRequiresMutualVerification(t *testing.T) {
 	}
 }
 
-func TestTLSCertificateAndKeyMustTravelTogether(t *testing.T) {
+func TestTLSWithCertWithoutKey__ReturnsError(t *testing.T) {
 	certPath, _ := testCertificate(t)
 	if _, err := TLSConfig(certPath, certPath, "", "daemon", false, false); err == nil {
 		t.Fatal("certificate without a key was accepted")
 	}
 }
 
-func TestTLSRejectsCAFileWithoutCertificates(t *testing.T) {
+func TestTLSCAFileWithoutCertificates__ReturnsError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "empty.pem")
 	if err := os.WriteFile(path, []byte("not a certificate\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -142,7 +142,7 @@ func TestTLSRejectsCAFileWithoutCertificates(t *testing.T) {
 	}
 }
 
-func TestTLSReportsUnreadableCA(t *testing.T) {
+func TestTLSWithMissingCAFile__ReturnsError(t *testing.T) {
 	if _, err := TLSConfig(filepath.Join(t.TempDir(), "missing.pem"), "", "", "daemon", false, false); err == nil {
 		t.Fatal("a missing CA file was accepted")
 	}

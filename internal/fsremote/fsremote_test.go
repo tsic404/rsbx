@@ -52,7 +52,7 @@ func setlk(s *Server, h uint64, owner uint64, typ uint32, start, end uint64, wai
 	})
 }
 
-func TestOpenReadClose(t *testing.T) {
+func TestOpenReadThenClose__PreadReturnsBodyAndReuseFailsEBADF(t *testing.T) {
 	s, root := newServer(t)
 	h, resp := open(t, s, 1, filepath.Join(root, "a.txt"), uint32(syscall.O_RDONLY), 0)
 	if resp.Attr.Size != uint64(len("remote-body")) {
@@ -75,7 +75,7 @@ func TestOpenReadClose(t *testing.T) {
 
 // EOF is a successful short or empty read, never EIO: the caller asks for a
 // range and the kernel reports how much of it exists.
-func TestPreadEOFIsEmptySuccess(t *testing.T) {
+func TestPreadAtAndPastEOF__EmptyAndShortReadsSucceedOversizeIsEINVAL(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "a.txt")
 	h, _ := open(t, s, 1, p, uint32(syscall.O_RDONLY), 0)
@@ -102,7 +102,7 @@ func TestPreadEOFIsEmptySuccess(t *testing.T) {
 
 // A handle keeps the inode it opened: a rename between open and write must
 // not redirect the bytes to whatever the old name now names.
-func TestWritePreservesInodeAfterRenameReplacement(t *testing.T) {
+func TestWriteAfterNameReplaced__HandleKeepsOriginalInode(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "a.txt")
 	h, _ := open(t, s, 1, p, uint32(syscall.O_RDWR), 0)
@@ -137,7 +137,7 @@ func TestWritePreservesInodeAfterRenameReplacement(t *testing.T) {
 // An O_APPEND handle keeps appending to its own inode even after the name is
 // unlinked: there is no path to reopen, and the count is what the descriptor
 // accepted.
-func TestAppendAfterUnlink(t *testing.T) {
+func TestAppendAfterUnlink__AppendsToUnlinkedInodeInOrder(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "log")
 	if err := os.WriteFile(p, nil, 0o644); err != nil {
@@ -164,7 +164,7 @@ func TestAppendAfterUnlink(t *testing.T) {
 	}
 }
 
-func TestFstatCarriesIdentity(t *testing.T) {
+func TestFstat__ReportsIdentityAndTimestamps(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "a.txt")
 	h, _ := open(t, s, 1, p, uint32(syscall.O_RDWR), 0)
@@ -193,7 +193,7 @@ func TestFstatCarriesIdentity(t *testing.T) {
 
 // mkdir takes its mode from the typed field when set, else from the decimal
 // Arg the client uses, and never invents a default.
-func TestMkdirTypedModeAndDecimalArg(t *testing.T) {
+func TestMkdirModeSources__TypedWinsDecimalArgAndMissingIsEINVAL(t *testing.T) {
 	s, root := newServer(t)
 	if r := s.Handle(&proto.FxReq{ID: 1, Op: proto.FxMkdir, Path: filepath.Join(root, "fromarg"), Arg: "448"}); r.Kind != proto.KOk {
 		t.Fatalf("mkdir from decimal arg: kind=%d errno=%d", r.Kind, r.Errno)
@@ -224,7 +224,7 @@ func TestMkdirTypedModeAndDecimalArg(t *testing.T) {
 }
 
 // An omitted timestamp keeps what is on the file, nanoseconds included.
-func TestUtimesNanosecondsAndOmit(t *testing.T) {
+func TestUtimesNsecAndOmittedMtime__SetsAtimeAndKeepsMtime(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "a.txt")
 	var before syscall.Stat_t
@@ -263,7 +263,7 @@ func TestUtimesNanosecondsAndOmit(t *testing.T) {
 
 // Wrapped errnos keep their value, and only a metadata lookup may answer
 // KNone: a failed mutation or open is KErr with ENOENT.
-func TestWrappedErrnoAndMutationKinds(t *testing.T) {
+func TestWrappedErrnoAndMissingPath__MutationsKErrStatKNone(t *testing.T) {
 	s, root := newServer(t)
 	wrapped := fmt.Errorf("open %q: %w", "x", syscall.ENOENT)
 	resp := errResp(1, wrapped)
@@ -288,7 +288,7 @@ func TestWrappedErrnoAndMutationKinds(t *testing.T) {
 }
 
 // FxStat is Lstat: a symbolic link is reported as a link, not as its target.
-func TestStatPreservesSymlinkType(t *testing.T) {
+func TestStatOnSymlink__ReportsSymlinkTypeInStatAndListing(t *testing.T) {
 	s, root := newServer(t)
 	link := filepath.Join(root, "ln")
 	if err := os.Symlink("a.txt", link); err != nil {
@@ -322,7 +322,7 @@ func TestStatPreservesSymlinkType(t *testing.T) {
 	}
 }
 
-func TestPathOpsOnAbsolutePaths(t *testing.T) {
+func TestAbsolutePathOperations__SucceedAndDirectoryRemovalIsRefused(t *testing.T) {
 	s, root := newServer(t)
 	sub := filepath.Join(root, "sub")
 	if r := s.Handle(&proto.FxReq{ID: 1, Op: proto.FxStat, Path: sub}); r.Kind != proto.KStat || r.Attr.Mode&proto.SIFDIR == 0 {
@@ -373,7 +373,7 @@ func TestPathOpsOnAbsolutePaths(t *testing.T) {
 
 // A directory handle lists its own inode: renaming the directory after the
 // handle was opened must not send the listing to a replacement.
-func TestListThroughHandleSurvivesRename(t *testing.T) {
+func TestListThroughHandleAfterRename__ListsOpenedDirectory(t *testing.T) {
 	s, root := newServer(t)
 	dir := filepath.Join(root, "sub")
 	h, _ := open(t, s, 1, dir, uint32(syscall.O_RDONLY|syscall.O_DIRECTORY), 0)
@@ -410,7 +410,7 @@ func TestListThroughHandleSurvivesRename(t *testing.T) {
 
 // One Owner on one connection over one inode is one lock identity: its
 // handles do not conflict with each other, and another Owner does.
-func TestOwnerLockIdentity(t *testing.T) {
+func TestOwnerLockIdentity__OwnHandlesShareOtherOwnerConflicts(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "locked.bin")
 	if err := os.WriteFile(p, []byte("0123456789"), 0o644); err != nil {
@@ -502,7 +502,7 @@ func TestOwnerLockIdentity(t *testing.T) {
 
 // An unlock from an owner that holds nothing on the file succeeds without
 // creating a lock description, as F_SETLK with F_UNLCK does natively.
-func TestUnlockWithoutHeldLock(t *testing.T) {
+func TestUnlockWithoutHeldLock__Succeeds(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "idle.bin")
 	if err := os.WriteFile(p, []byte("0123456789"), 0o644); err != nil {
@@ -517,7 +517,7 @@ func TestUnlockWithoutHeldLock(t *testing.T) {
 
 // A waiting FxSetlkw is granted once the conflicting owner lets go, without
 // any goroutine parked in the kernel.
-func TestSetlkwGrantedAfterRelease(t *testing.T) {
+func TestSetlkwOnHeldRange__GrantedAfterOwnerUnlocks(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "wait2.bin")
 	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
@@ -548,7 +548,7 @@ func TestSetlkwGrantedAfterRelease(t *testing.T) {
 
 // OFD locks are arbitrated by the kernel against native POSIX record locks,
 // so a program running beside the daemon conflicts with a client.
-func TestLockConflictsWithNativePOSIX(t *testing.T) {
+func TestDaemonLockAgainstNativePOSIX__ConflictsThenGrantedAfterNativeUnlock(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "native.bin")
 	if err := os.WriteFile(p, []byte("0123456789"), 0o644); err != nil {
@@ -580,7 +580,7 @@ func TestLockConflictsWithNativePOSIX(t *testing.T) {
 }
 
 // Closing the file releases the locks held for it, so the range is free.
-func TestCloseHandleReleasesLock(t *testing.T) {
+func TestCloseOfLockedHandle__ReleasesLockForOtherOwner(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "held.bin")
 	if err := os.WriteFile(p, []byte("0123456789"), 0o644); err != nil {
@@ -606,7 +606,7 @@ func TestCloseHandleReleasesLock(t *testing.T) {
 // A blocking FxSetlkw must be cancellable: the daemon closes the descriptors
 // when the connection dies, and the waiter returns instead of parking
 // forever. Nothing is left blocked in the kernel either.
-func TestSetlkwCancellableByClose(t *testing.T) {
+func TestSetlkwThenServerClose__CancelsBlockedWaiter(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "wait.bin")
 	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
@@ -642,7 +642,7 @@ func TestSetlkwCancellableByClose(t *testing.T) {
 
 // Close drops every descriptor and lock; later requests are answered with
 // EBADF instead of leaking a descriptor on a closed server.
-func TestCloseReleasesLocksAndHandles(t *testing.T) {
+func TestServerClose__RejectsWithEBADFAndReleasesLocks(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "cleanup.bin")
 	if err := os.WriteFile(p, []byte("0123456789"), 0o644); err != nil {
@@ -678,7 +678,7 @@ func TestCloseReleasesLocksAndHandles(t *testing.T) {
 	}
 }
 
-func TestFchmodAndFutimes(t *testing.T) {
+func TestFchmodThenFutimes__UpdatesPermissionsAndMtime(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "a.txt")
 	h, _ := open(t, s, 1, p, uint32(syscall.O_RDWR), 0)
@@ -707,7 +707,7 @@ func TestFchmodAndFutimes(t *testing.T) {
 
 // An omitted field must keep the timestamp that is already on the file, not
 // stamp it with now: a caller moving mtime must not also touch atime.
-func TestFutimesOmitKeepsTimestamp(t *testing.T) {
+func TestFutimesWithOmittedMtime__KeepsMtimeAndSetsAtime(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "a.txt")
 	var before syscall.Stat_t
@@ -732,7 +732,7 @@ func TestFutimesOmitKeepsTimestamp(t *testing.T) {
 	}
 }
 
-func TestFsyncFile(t *testing.T) {
+func TestFsyncOnOpenHandle__Succeeds(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "sync.txt")
 	if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
@@ -745,7 +745,7 @@ func TestFsyncFile(t *testing.T) {
 	}
 }
 
-func TestPwriteAndFtruncate(t *testing.T) {
+func TestPwriteThenFtruncate__ReportsCountAndTruncatesContent(t *testing.T) {
 	s, root := newServer(t)
 	p := filepath.Join(root, "w.bin")
 	h, _ := open(t, s, 1, p, uint32(syscall.O_RDWR|syscall.O_CREAT), 0o644)
@@ -765,7 +765,7 @@ func TestPwriteAndFtruncate(t *testing.T) {
 	}
 }
 
-func TestUnknownOp(t *testing.T) {
+func TestUnknownOpCode__ReturnsKErrWithUnknownMessage(t *testing.T) {
 	s, _ := newServer(t)
 	resp := s.Handle(&proto.FxReq{ID: 1, Op: 99, Path: "/x"})
 	if resp.Kind != proto.KErr || !strings.Contains(resp.Err, "unknown") {

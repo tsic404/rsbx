@@ -8,7 +8,7 @@ import (
 
 // A range that reaches the end of the file becomes a zero length, the
 // kernel's own spelling; deriving a length from those ends overflows.
-func TestToFlockWholeFileNeverOverflows(t *testing.T) {
+func TestToFlockWholeFileEnd__YieldsZeroLengthLock(t *testing.T) {
 	for _, end := range []uint64{math.MaxInt64, ^uint64(0)} {
 		fl, err := ToFlock(syscall.F_WRLCK, 0, end)
 		if err != nil {
@@ -23,7 +23,7 @@ func TestToFlockWholeFileNeverOverflows(t *testing.T) {
 	}
 }
 
-func TestToFlockPartialRangeIsInclusive(t *testing.T) {
+func TestToFlockPartialRange__InclusiveEndBecomesExactLength(t *testing.T) {
 	fl, err := ToFlock(syscall.F_RDLCK, 10, 109)
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +37,7 @@ func TestToFlockPartialRangeIsInclusive(t *testing.T) {
 	}
 }
 
-func TestToFlockRejectsRangesTheKernelCannotExpress(t *testing.T) {
+func TestToFlockInexpressibleRange__ReturnsInvalidArgument(t *testing.T) {
 	if _, err := ToFlock(syscall.F_WRLCK, 10, 5); err != syscall.EINVAL {
 		t.Fatalf("end before start: %v, want EINVAL", err)
 	}
@@ -46,7 +46,7 @@ func TestToFlockRejectsRangesTheKernelCannotExpress(t *testing.T) {
 	}
 }
 
-func TestEndSpellsEndOfFileAsTheMaximum(t *testing.T) {
+func TestRangeEndComputation__ZeroLengthMeansMaximumElseLastByte(t *testing.T) {
 	if got := End(0, 0); got != ^uint64(0) {
 		t.Fatalf("zero length = %d, want the maximum", got)
 	}
@@ -60,7 +60,7 @@ func TestEndSpellsEndOfFileAsTheMaximum(t *testing.T) {
 
 // A reply must never spell end-of-file as the protocol's maximum: the kernel
 // checks a conflicting lock's end against OFFSET_MAX and answers EIO beyond it.
-func TestReplyEndStaysWithinTheKernelMaximum(t *testing.T) {
+func TestReplyEndClamped__NeverExceedsKernelMaximumOffset(t *testing.T) {
 	for _, end := range []uint64{^uint64(0), math.MaxInt64, math.MaxInt64 + 1} {
 		if got := ReplyEnd(end); got != math.MaxInt64 {
 			t.Fatalf("reply end for %d = %d, want %d", end, got, uint64(math.MaxInt64))

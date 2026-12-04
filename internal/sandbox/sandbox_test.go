@@ -13,7 +13,7 @@ import (
 
 // Multiple invocations of the same configuration must neither replace each
 // other's broker/cache nor delete the operator's files during cleanup.
-func TestSessionsOwnDisjointResources(t *testing.T) {
+func TestConcurrentSessions__OwnDisjointResources(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.Sandbox.Mount = filepath.Join(dir, "mounts")
@@ -60,7 +60,7 @@ func TestSessionsOwnDisjointResources(t *testing.T) {
 	}
 }
 
-func TestSessionControlCannotBeExposedThroughLocalSymlink(t *testing.T) {
+func TestLocalSymlinkToSessionControl__IsRejected(t *testing.T) {
 	dir := t.TempDir()
 	control := filepath.Join(dir, "control")
 	if err := os.Mkdir(control, 0o700); err != nil {
@@ -89,7 +89,7 @@ func TestSessionControlCannotBeExposedThroughLocalSymlink(t *testing.T) {
 
 // A sibling that merely shares a name prefix is not inside the root, and the
 // filesystem root contains every absolute path rather than only "//" children.
-func TestWithinRootBoundary(t *testing.T) {
+func TestWithin__RespectsPathComponentBoundary(t *testing.T) {
 	cases := []struct {
 		filename, root string
 		want           bool
@@ -110,7 +110,7 @@ func TestWithinRootBoundary(t *testing.T) {
 
 // A failed worker must not turn cleanup into a false success, and it must not
 // remove directories this session does not own.
-func TestCloseReportsFailureAndKeepsForeignPaths(t *testing.T) {
+func TestCloseWithFailedWorker__ReportsErrorAndKeepsForeignPaths(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.Sandbox.Mount = filepath.Join(dir, "mounts")
@@ -150,7 +150,7 @@ func TestCloseReportsFailureAndKeepsForeignPaths(t *testing.T) {
 // drives the worker's exact authenticated-cleanup steps without FUSE: only the
 // allocated mount/cache directories may disappear, and the configuration
 // bases, the persistent asset cache, and other sessions' directories must not.
-func TestFilesystemWorkerReleasesOnlyOwnedSessionResources(t *testing.T) {
+func TestFilesystemWorkerCleanup__RemovesOnlyOwnedResources(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testCfg()
 	cfg.Sandbox.Mount = filepath.Join(dir, "mounts")
@@ -210,7 +210,7 @@ func TestFilesystemWorkerReleasesOnlyOwnedSessionResources(t *testing.T) {
 // A live mount point is never emptied: if unmount failed and the directory
 // still holds kernel-visible content, cleanup reports the failure and leaves
 // the directory in place instead of deleting it or its scratch tree.
-func TestSessionResourceRefusesToRemoveLiveMount(t *testing.T) {
+func TestRemoveSessionResourcesWithLiveMount__RefusesAndKeepsContent(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testCfg()
 	cfg.Sandbox.Mount = filepath.Join(dir, "mounts")
@@ -239,7 +239,7 @@ func TestSessionResourceRefusesToRemoveLiveMount(t *testing.T) {
 // Cleanup refuses paths it did not allocate: a session name under a different
 // base, a non-session directory in the base, and a replacement directory that
 // reused the name after the original was moved away.
-func TestSessionResourceRefusesForeignAndReplacedPaths(t *testing.T) {
+func TestRemoveOwnedSessionDirForeignOrReplacedPath__IsRefused(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testCfg()
 	cfg.Sandbox.Mount = filepath.Join(dir, "mounts")
@@ -283,7 +283,7 @@ func TestSessionResourceRefusesForeignAndReplacedPaths(t *testing.T) {
 // The worker will not accept a spec that names a different session, a foreign
 // base, or a resource whose identity no longer matches: the controller is the
 // only party allowed to say what this session allocated.
-func TestFilesystemSpecRejectsUnownedResources(t *testing.T) {
+func TestFilesystemSpecUnownedResource__IsRejected(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testCfg()
 	cfg.Sandbox.Mount = filepath.Join(dir, "mounts")

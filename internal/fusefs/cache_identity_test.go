@@ -15,7 +15,7 @@ import (
 // A reply sent before the connection was lost must not be stored after it. The
 // request it answers may belong to a daemon that is already gone, and the
 // disconnect has just dropped everything that came from that connection.
-func TestReplySentBeforeADisconnectIsNotRetained(t *testing.T) {
+func TestReplySentBeforeDisconnect__DropsStaleButKeepsFresh(t *testing.T) {
 	state := newMountState(&Layout{})
 	src := backing{kind: sourceRemote, attr: proto.Attr{Mode: proto.SIFREG, Ino: 7}}
 	id := dirID{dev: 1, ino: 2}
@@ -49,7 +49,7 @@ func TestReplySentBeforeADisconnectIsNotRetained(t *testing.T) {
 // A descriptor listing reads each child from the directory it opened. A bare
 // name resolved against the daemon's working directory would report a
 // same-named object from there instead of the child that was listed.
-func TestListedChildAttributesComeFromTheListedDirectory(t *testing.T) {
+func TestListedChildWithDecoyInDaemonCwd__KeepsListedAttributesWithoutStat(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	dir := filepath.Join(root, "enum")
 	child := hostFile(t, dir, "target", []byte("payload"), 0o644)
@@ -84,7 +84,7 @@ func TestListedChildAttributesComeFromTheListedDirectory(t *testing.T) {
 // A directory handle answers for the inode it opened, and a directory replaced
 // at its old path is a different directory with its own children. A listing
 // filed under the name would hand one directory's children to the other.
-func TestDirectoryListingFollowsTheInodeAcrossAPathSwap(t *testing.T) {
+func TestPathSwapWithOpenDirectoryHandle__ListsOpenedInodeAndMovesChild(t *testing.T) {
 	mnt, root, remote := cacheMount(t)
 	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
 	hostFile(t, a, "one.txt", []byte("one"), 0o644)
@@ -137,7 +137,7 @@ func TestDirectoryListingFollowsTheInodeAcrossAPathSwap(t *testing.T) {
 // only when the daemon confirmed the name that inode currently has. Keyed by
 // path instead, one directory's entries would answer for another directory
 // placed at that path.
-func TestListingsAreKeyedByInodeAndNamedByConfirmation(t *testing.T) {
+func TestListingKeyedByInode__IgnoresOtherInodeAndFilesNoUnconfirmedChild(t *testing.T) {
 	state := newMountState(&Layout{})
 	first, second := dirID{dev: 1, ino: 10}, dirID{dev: 1, ino: 11}
 	one := []proto.DirEntry{{Name: "one", Attr: proto.Attr{Mode: proto.SIFREG, Ino: 20}}}
@@ -174,7 +174,7 @@ func (r *statRemote) WriteFile(string, []byte) error              { return nil }
 // The attributes a query obtains are the ones that may be reused. Retaining the
 // node's original attributes stores the value the query just replaced, so the
 // next query inside the window reads back the old one.
-func TestRefreshedAttributesAreTheOnesRetained(t *testing.T) {
+func TestGetattrWithLargerDaemonSize__ReturnsAndRetainsFreshAttributes(t *testing.T) {
 	old := proto.Attr{Mode: proto.SIFREG | 0o644, Ino: 11, Dev: 1, Size: 3}
 	fresh := proto.Attr{Mode: proto.SIFREG | 0o644, Ino: 11, Dev: 1, Size: 12}
 	lay := &Layout{Remote: &statRemote{attr: fresh}}
@@ -208,7 +208,7 @@ func entryNames(ents []os.DirEntry) []string {
 
 // A reply from the connection that is already gone must not evict what the
 // current connection has obtained in the meantime.
-func TestStaleReplyDoesNotEvictCurrentResults(t *testing.T) {
+func TestStaleEpochReply__KeepsCurrentResolveListingAndChild(t *testing.T) {
 	state := newMountState(&Layout{})
 	src := backing{kind: sourceRemote, attr: proto.Attr{Mode: proto.SIFREG, Ino: 7}}
 	id := dirID{dev: 1, ino: 2}
@@ -239,7 +239,7 @@ func TestStaleReplyDoesNotEvictCurrentResults(t *testing.T) {
 
 // A listing of the daemon's tree must not fill a path the view serves from a
 // declared local tree, and a retained remote answer must not be used there.
-func TestRemoteListingDoesNotFillADeclaredLocalTree(t *testing.T) {
+func TestRemoteListingUnderDeclaredLocalTree__FilesNoChildAndIsNotServed(t *testing.T) {
 	const prefix = "/local/tree"
 	root := NewRoot(&Layout{Remote: &statRemote{}, Local: readOnlyTree{prefix: prefix}})
 	if err := root.Err(); err != nil {
@@ -265,7 +265,7 @@ func TestRemoteListingDoesNotFillADeclaredLocalTree(t *testing.T) {
 // A child that travelled with a listing answers for the directory the listing
 // was read from. Once that path names another inode, the child is not an answer
 // for it any more.
-func TestPrefilledChildIsBoundToItsListingDirectory(t *testing.T) {
+func TestPrefilledChildAfterParentReplacement__IsNoLongerAnswerable(t *testing.T) {
 	state := newMountState(&Layout{})
 	listed := dirID{dev: 1, ino: 2}
 	state.retainListing(listed, "/d", []proto.DirEntry{{
@@ -286,7 +286,7 @@ func TestPrefilledChildIsBoundToItsListingDirectory(t *testing.T) {
 // A listing delivered late must not put back the directory it was read from.
 // The path may already have been resolved to a replacement, and the older
 // inode's children must not answer under the newer one.
-func TestLateListingDoesNotUndoANewerParentResolution(t *testing.T) {
+func TestLateListingAfterNewerParentResolve__KeepsNewInodeAndIgnoresOldChild(t *testing.T) {
 	state := newMountState(&Layout{})
 	enumeration := state.beginRequest()
 	newer := state.beginRequest()

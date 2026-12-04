@@ -9,7 +9,7 @@ import (
 // The entry program is started by the session, so it runs locally by
 // definition. Requiring it in local.allow as well only ever produced an
 // execvp failure at start-up.
-func TestEntryProgramIsAllowedImplicitly(t *testing.T) {
+func TestEntryProgramOutsideAllowlist__IsLocalAndLandlockGranted(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	entry := filepath.Join(dir, "entry")
 	if err := os.WriteFile(entry, []byte("#!/bin/sh\n"), 0o755); err != nil {
@@ -49,7 +49,7 @@ func TestEntryProgramIsAllowedImplicitly(t *testing.T) {
 
 // A relative entry cannot be resolved inside the sandbox, so it is rejected
 // rather than silently failing at exec time.
-func TestRelativeEntryRejected(t *testing.T) {
+func TestRelativeEntry__IsRejectedByPrepare(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	for _, helper := range []string{"rsbx-tramp", "rsbx-guard"} {
 		if err := os.WriteFile(filepath.Join(dir, helper), []byte("x"), 0o755); err != nil {

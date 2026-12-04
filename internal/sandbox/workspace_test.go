@@ -16,7 +16,7 @@ import (
 // A declared workspace replaces the caller's own working directory: the
 // session starts at the path in the daemon's tree, not wherever rsbx happened
 // to be launched from.
-func TestWorkspaceBecomesSessionStartDir(t *testing.T) {
+func TestSetWorkspace__BecomesStartDir(t *testing.T) {
 	plan, dir := testPlan(t, []string{"/bin/sh"}, nil)
 	ws := filepath.Join(dir, "daemon-tree", "tasks", "17")
 	if err := plan.SetWorkspace(ws, ""); err != nil {
@@ -33,7 +33,7 @@ func TestWorkspaceBecomesSessionStartDir(t *testing.T) {
 
 // A workspace inside a tree this machine declares local is local content, so
 // remote commands could not reach it; the declaration is refused.
-func TestWorkspaceRejectsLocalTree(t *testing.T) {
+func TestWorkspaceInsideLocalTree__IsRejected(t *testing.T) {
 	private := t.TempDir()
 	plan, _ := testPlan(t, []string{"/bin/sh"}, []string{private})
 	if err := plan.SetWorkspace(filepath.Join(private, "ws"), ""); err == nil {
@@ -43,7 +43,7 @@ func TestWorkspaceRejectsLocalTree(t *testing.T) {
 
 // A seed living in a local tree is private material; it must not travel
 // through the initialization channel.
-func TestWorkspaceRejectsPrivateSeed(t *testing.T) {
+func TestWorkspaceWithPrivateSeed__IsRejected(t *testing.T) {
 	private := t.TempDir()
 	if err := os.WriteFile(filepath.Join(private, "private.txt"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestWorkspaceRejectsPrivateSeed(t *testing.T) {
 
 // Reserved paths are session facilities or kernel views, not daemon content:
 // a workspace cannot be created there.
-func TestWorkspaceRejectsReservedPaths(t *testing.T) {
+func TestWorkspaceAtReservedPath__IsRejected(t *testing.T) {
 	plan, _ := testPlan(t, []string{"/bin/sh"}, nil)
 	for _, path := range []string{
 		BrokerDir + "/ws",
@@ -73,7 +73,7 @@ func TestWorkspaceRejectsReservedPaths(t *testing.T) {
 // A daemon that accepts the connection and then stops answering must not hold
 // the start open: cancelling the session closes the transport, which releases
 // the pending request, and the initialization returns.
-func TestEnsureWorkspaceReturnsWhenSessionIsCancelled(t *testing.T) {
+func TestEnsureWorkspaceCancelledContext__ReturnsAndClosesTransport(t *testing.T) {
 	dir := tempDirOutsideTmp(t)
 	sock := filepath.Join(dir, "d.sock")
 	ln, err := net.Listen("unix", sock)

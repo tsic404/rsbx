@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestGuardAcceptsOnlyFixedDescriptorArguments(t *testing.T) {
+func TestGuardArgvDeviations__RejectedWithExpectedError(t *testing.T) {
 	valid := []string{"/bin/rsbx-guard", "-rsbx-guard-spec-fd", "3", "-rsbx-guard-gate-fd", "4"}
 	if err := checkGuardArgs(valid); err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestGuardAcceptsOnlyFixedDescriptorArguments(t *testing.T) {
 	}
 }
 
-func TestGuardGateRequiresExactlyOneReleaseByteAndEOF(t *testing.T) {
+func TestGuardGateRead__SucceedsOnlyForSingleReleaseByteThenEOF(t *testing.T) {
 	for _, body := range []string{"1", "", "0", "11", "1\n", "x1"} {
 		t.Run(body, func(t *testing.T) {
 			var fds [2]int
@@ -74,7 +74,7 @@ func TestGuardGateRequiresExactlyOneReleaseByteAndEOF(t *testing.T) {
 	}
 }
 
-func TestGuardPinsExecutingThreadAndNeverReadsControlEnvironment(t *testing.T) {
+func TestGuardMainSource__LocksOSThreadFirstAndAvoidsEnvironmentReads(t *testing.T) {
 	_, testFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate guard source")

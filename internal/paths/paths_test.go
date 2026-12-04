@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestMatchNestedTakesPrecedence(t *testing.T) {
+func TestSetOverlappingRoots__LongestPrefixDecidesLocalityAndWritability(t *testing.T) {
 	ro, err := New([]string{"/usr"}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -36,13 +36,13 @@ func TestMatchNestedTakesPrecedence(t *testing.T) {
 	}
 }
 
-func TestRelativeRejected(t *testing.T) {
+func TestNewRelativePath__ReturnsError(t *testing.T) {
 	if _, err := New([]string{"relative/path"}, false); err == nil {
 		t.Fatal("relative path accepted")
 	}
 }
 
-func TestMissingEntryStillMatches(t *testing.T) {
+func TestSetRootMissingOnDisk__StillMatchesDescendants(t *testing.T) {
 	s, err := New([]string{"/does/not/exist"}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func TestMissingEntryStillMatches(t *testing.T) {
 
 // WithReadOnly keeps the longest-prefix order, so a writable subtree inside a
 // read-only tree stays writable.
-func TestWithReadOnlyKeepsPrecedence(t *testing.T) {
+func TestWithReadOnlyOverNestedWritable__KeepsLongestPrefix(t *testing.T) {
 	s, err := New([]string{"/usr", "/usr/local/work"}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ func TestWithReadOnlyKeepsPrecedence(t *testing.T) {
 	}
 }
 
-func TestWithAddsRulesAndKeepsReadOnlyPrecedence(t *testing.T) {
+func TestWithDuplicateRules__ReadOnlyWinsAndRootsDedupe(t *testing.T) {
 	first, err := New([]string{"/usr"}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestWithAddsRulesAndKeepsReadOnlyPrecedence(t *testing.T) {
 	}
 }
 
-func TestPatternsKeepGlobForCreatedLater(t *testing.T) {
+func TestPatternsGlobNotYetOnDisk__ReturnsWritablePattern(t *testing.T) {
 	s, err := New([]string{"/work/*/*/codex-home"}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func TestPatternsKeepGlobForCreatedLater(t *testing.T) {
 	}
 }
 
-func TestWithReadOnlyWinsOverWritablePattern(t *testing.T) {
+func TestWithReadOnlyMatchingGlob__MarksPatternReadOnly(t *testing.T) {
 	writable, err := New([]string{"/work/*/*/codex-home"}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestWithReadOnlyWinsOverWritablePattern(t *testing.T) {
 	}
 }
 
-func TestWithPatternsAddsGlob(t *testing.T) {
+func TestWithPatterns__AddsGlobToSet(t *testing.T) {
 	base, err := New([]string{"/static"}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +159,7 @@ func TestWithPatternsAddsGlob(t *testing.T) {
 	}
 }
 
-func TestPatternIntersectsTree(t *testing.T) {
+func TestPatternIntersectsTree__MatchesByGlobDepthAndAnchor(t *testing.T) {
 	pat := Pattern{Glob: "/work/*/*/codex-home", Anchor: "/work"}
 	cases := []struct {
 		tree string
@@ -178,7 +178,7 @@ func TestPatternIntersectsTree(t *testing.T) {
 	}
 }
 
-func TestPatternIntersectsDescendantOfRemoteWorkspace(t *testing.T) {
+func TestSiblingCodexHomeGlob__DoesNotIntersectWorkspaceWorkdir(t *testing.T) {
 	pat := Pattern{Glob: "/work/*/*/codex-home", Anchor: "/work"}
 	if !pat.Intersects("/work/device/task/workdir") {
 		// The glob is not deeper than this workspace, so it cannot name a child
@@ -192,7 +192,7 @@ func TestPatternIntersectsDescendantOfRemoteWorkspace(t *testing.T) {
 // existing prefix keeps the literal spelling when it is really a different
 // place: an alias to a control directory must compare at the resolved
 // coordinate, because the session itself creates the missing tail later.
-func TestPatternCanonicalResolvesAliasWithMissingTail(t *testing.T) {
+func TestPatternCanonicalMissingTailAlias__MatchesResolvedTreeOnly(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
 	if err := os.MkdirAll(real, 0o755); err != nil {
@@ -215,7 +215,7 @@ func TestPatternCanonicalResolvesAliasWithMissingTail(t *testing.T) {
 	}
 }
 
-func TestResolveExistingKeepsMissingTail(t *testing.T) {
+func TestResolveExistingPathWithMissingTail__ResolvesAliasPrefixAndKeepsTail(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
 	if err := os.MkdirAll(real, 0o755); err != nil {
@@ -235,7 +235,7 @@ func TestResolveExistingKeepsMissingTail(t *testing.T) {
 	}
 }
 
-func TestPatternCanonicalRootAliasNoDoubleSlash(t *testing.T) {
+func TestPatternCanonicalRootAlias__YieldsRootAnchorWithoutDoubleSlash(t *testing.T) {
 	base := t.TempDir()
 	alias := filepath.Join(base, "alias-root")
 	if err := os.Symlink("/", alias); err != nil {
@@ -257,7 +257,7 @@ func TestPatternCanonicalRootAliasNoDoubleSlash(t *testing.T) {
 	}
 }
 
-func TestPatternIntersectsLiteralGlobCharsInAnchor(t *testing.T) {
+func TestPatternAnchorWithBracketCharacters__TreatedLiterally(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "d[1]")
 	if err := os.MkdirAll(filepath.Join(dir, "s1"), 0o755); err != nil {
@@ -283,7 +283,7 @@ func TestPatternIntersectsLiteralGlobCharsInAnchor(t *testing.T) {
 // check compare against. It must consume the frozen AnchorResolved, not
 // re-resolve the configured alias: a retargeted alias after the session rule
 // set was frozen cannot move the boundary either check used.
-func TestPatternCanonicalUsesFrozenAnchor(t *testing.T) {
+func TestPatternCanonicalAfterAliasRetarget__KeepsFrozenAnchor(t *testing.T) {
 	base := t.TempDir()
 	authorized := filepath.Join(base, "authorized")
 	outside := filepath.Join(base, "outside")

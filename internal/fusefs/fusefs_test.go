@@ -124,7 +124,7 @@ func readNode(t *testing.T, node *Node) []byte {
 	return readHandle(t, node, h)
 }
 
-func TestRemoteExecutableAndSharedObjectPreserveBytes(t *testing.T) {
+func TestRemoteExecutableAndSharedObjectLookup__KeepsDaemonSourceSizeAndBytes(t *testing.T) {
 	root, remote := sourceRoot(t, &Layout{})
 	for _, filename := range []string{"/proj/tool", "/proj/libfoo.so", "/proj/ld-linux-project.so.2"} {
 		body := []byte("original daemon bytes for " + filename)
@@ -139,7 +139,7 @@ func TestRemoteExecutableAndSharedObjectPreserveBytes(t *testing.T) {
 	}
 }
 
-func TestRemoteExecutableWritesUseDaemonDescriptor(t *testing.T) {
+func TestRemoteExecutableWrite__LandsOnDaemonDescriptor(t *testing.T) {
 	root, remote := sourceRoot(t, &Layout{})
 	daemonFile(t, remote, "/proj/tool", []byte("original"), 0o755)
 	node, _ := lookupNode(t, root, "/proj/tool")
@@ -162,7 +162,7 @@ func TestRemoteExecutableWritesUseDaemonDescriptor(t *testing.T) {
 // Offset; encoding them anywhere else left the daemon applying chmod(0), which
 // turned a 0755 install into a 0000 inode that the exec gate then refused.
 // This asserts the daemon-side mode directly, so it holds without /dev/fuse.
-func TestRemoteSetattrSendsModeInModeField(t *testing.T) {
+func TestSetattrModeAndSize__ApplyToDaemonInodeAndReply(t *testing.T) {
 	root, remote := sourceRoot(t, &Layout{})
 	daemonFile(t, remote, "/proj/install", []byte("\x7fELF"), 0o600)
 	node, _ := lookupNode(t, root, "/proj/install")
@@ -206,7 +206,7 @@ func TestRemoteSetattrSendsModeInModeField(t *testing.T) {
 	}
 }
 
-func TestRemoteHandleKeepsInodeAfterRenameAndUnlink(t *testing.T) {
+func TestRemoteHandleAfterRenameAndUnlink__KeepsBytesAndInode(t *testing.T) {
 	root, remote := sourceRoot(t, &Layout{})
 	daemonFile(t, remote, "/proj/held", []byte("original"), 0o600)
 	node, entry := lookupNode(t, root, "/proj/held")
@@ -238,7 +238,7 @@ func TestRemoteHandleKeepsInodeAfterRenameAndUnlink(t *testing.T) {
 	}
 }
 
-func TestLookupSourceNeverSwitchesAfterReplacement(t *testing.T) {
+func TestReplacedRemoteInode__OpenAndExpiredStatReturnESTALE(t *testing.T) {
 	root, remote := sourceRoot(t, &Layout{})
 	daemonFile(t, remote, "/proj/held", []byte("original"), 0o600)
 	node, _ := lookupNode(t, root, "/proj/held")
@@ -270,7 +270,7 @@ func TestLookupSourceNeverSwitchesAfterReplacement(t *testing.T) {
 	}
 }
 
-func TestRemoteDirectoryHandleListsItsOpenedInode(t *testing.T) {
+func TestRemoteDirectoryHandleAfterRename__ListsOpenedInodeOnly(t *testing.T) {
 	root, remote := sourceRoot(t, &Layout{})
 	daemonFile(t, remote, "/proj/dir/original", []byte("x"), 0o600)
 	node, _ := lookupNode(t, root, "/proj/dir")
@@ -290,7 +290,7 @@ func TestRemoteDirectoryHandleListsItsOpenedInode(t *testing.T) {
 	}
 }
 
-func TestRemoteReadIsLiveWithoutAPageCache(t *testing.T) {
+func TestRemoteHandle__OmitsPageCacheAndReadsLiveBytes(t *testing.T) {
 	root, remote := sourceRoot(t, &Layout{})
 	daemonFile(t, remote, "/proj/live", []byte("first-generation"), 0o600)
 	node, _ := lookupNode(t, root, "/proj/live")
@@ -310,7 +310,7 @@ func TestRemoteReadIsLiveWithoutAPageCache(t *testing.T) {
 	h.(*handle).Release(context.Background())
 }
 
-func TestRemoteDirectoryUnionListsOnlyConcreteAssets(t *testing.T) {
+func TestUnionDirectoryListing__ShowsOnlyConcreteAssets(t *testing.T) {
 	program := filepath.Join(t.TempDir(), "program")
 	if err := os.WriteFile(program, []byte("program"), 0o755); err != nil {
 		t.Fatal(err)
@@ -348,7 +348,7 @@ func TestRemoteDirectoryUnionListsOnlyConcreteAssets(t *testing.T) {
 	}
 }
 
-func TestConfigurationTreesNeverMergeDaemonContent(t *testing.T) {
+func TestConfigurationTree__ReadsHostOnlyAndListsNoDaemonContent(t *testing.T) {
 	dir := t.TempDir()
 	configuration := filepath.Join(dir, "configuration")
 	if err := os.Mkdir(configuration, 0o700); err != nil {
@@ -388,7 +388,7 @@ func TestConfigurationTreesNeverMergeDaemonContent(t *testing.T) {
 	}
 }
 
-func TestConfigurationSymlinkCannotEscapeItsHostRoot(t *testing.T) {
+func TestConfigurationInteriorSymlink__IsNotFollowedByHostOperations(t *testing.T) {
 	dir := t.TempDir()
 	configuration, outside := filepath.Join(dir, "configuration"), filepath.Join(dir, "outside")
 	for _, directory := range []string{configuration, outside} {
@@ -420,7 +420,7 @@ func TestConfigurationSymlinkCannotEscapeItsHostRoot(t *testing.T) {
 	}
 }
 
-func TestConfigurationRootDescriptorSurvivesHostPathReplacement(t *testing.T) {
+func TestConfigurationRootAfterPathReplacement__ServesChosenRoot(t *testing.T) {
 	dir := t.TempDir()
 	configuration, moved, outside := filepath.Join(dir, "configuration"), filepath.Join(dir, "moved"), filepath.Join(dir, "outside")
 	for _, directory := range []string{configuration, outside} {
@@ -447,7 +447,7 @@ func TestConfigurationRootDescriptorSurvivesHostPathReplacement(t *testing.T) {
 	}
 }
 
-func TestConfigurationHardLinkCannotModifyRuntimeAsset(t *testing.T) {
+func TestHardLinkAliasToRuntimeAsset__WritesReturnEROFS(t *testing.T) {
 	dir := t.TempDir()
 	configuration := filepath.Join(dir, "configuration")
 	if err := os.Mkdir(configuration, 0o700); err != nil {
@@ -475,7 +475,7 @@ func TestConfigurationHardLinkCannotModifyRuntimeAsset(t *testing.T) {
 	}
 }
 
-func TestLocalHandlesKeepAppendFsyncLockAndIdentity(t *testing.T) {
+func TestLocalAppendHandle__KeepsBytesLockAndIdentity(t *testing.T) {
 	dir := t.TempDir()
 	filename := filepath.Join(dir, "log")
 	if err := os.WriteFile(filename, []byte("one"), 0o600); err != nil {
@@ -514,7 +514,7 @@ func TestLocalHandlesKeepAppendFsyncLockAndIdentity(t *testing.T) {
 	}
 }
 
-func TestLocalNodeKeepsChosenSourceAfterReplacement(t *testing.T) {
+func TestReplacedLocalNode__OpenReturnsESTALEWithoutTruncating(t *testing.T) {
 	dir := t.TempDir()
 	filename, replacement := filepath.Join(dir, "settings"), filepath.Join(dir, "replacement")
 	if err := os.WriteFile(filename, []byte("original"), 0o600); err != nil {
@@ -536,7 +536,7 @@ func TestLocalNodeKeepsChosenSourceAfterReplacement(t *testing.T) {
 	}
 }
 
-func TestUnionRenameIsRejectedAcrossDaemonBoundary(t *testing.T) {
+func TestRenameFromConfigurationTreeToDaemon__ReturnsEXDEV(t *testing.T) {
 	configuration := filepath.Join(t.TempDir(), "configuration")
 	if err := os.Mkdir(configuration, 0o700); err != nil {
 		t.Fatal(err)
@@ -556,7 +556,7 @@ func TestUnionRenameIsRejectedAcrossDaemonBoundary(t *testing.T) {
 	}
 }
 
-func TestHardLinkAndStructuralInodesShareIdentity(t *testing.T) {
+func TestDaemonHardLinks__ShareInodeAndLinkCount(t *testing.T) {
 	root, remote := sourceRoot(t, &Layout{})
 	daemonFile(t, remote, "/proj/one", []byte("shared"), 0o600)
 	if err := os.Link(remote.host("/proj/one"), remote.host("/proj/two")); err != nil {
@@ -572,7 +572,7 @@ func TestHardLinkAndStructuralInodesShareIdentity(t *testing.T) {
 	}
 }
 
-func TestSyntheticFilesAndDirectoriesStaySandboxOwned(t *testing.T) {
+func TestSyntheticNodes__RejectWritesAndServeEmptyPlaceholder(t *testing.T) {
 	root, _ := sourceRoot(t, &Layout{Synthetic: []string{"/proc"}, SyntheticFiles: []string{"/.rsbx-helpers/helper"}})
 	proc, _ := lookupNode(t, root, "/proc")
 	if _, _, errno := proc.Open(context.Background(), uint32(os.O_RDONLY)); errno != syscall.EISDIR {
@@ -590,7 +590,7 @@ func TestSyntheticFilesAndDirectoriesStaySandboxOwned(t *testing.T) {
 	}
 }
 
-func TestReadOnlyAndRuntimeAssetsRejectEveryWriteEntryPoint(t *testing.T) {
+func TestReadOnlyAndRuntimeAssets__RejectOpenCreateChmodAndUnlink(t *testing.T) {
 	dir := t.TempDir()
 	readOnly, program, library := filepath.Join(dir, "read-only"), filepath.Join(dir, "program"), filepath.Join(dir, "library")
 	if err := os.Mkdir(readOnly, 0o700); err != nil {
@@ -633,7 +633,7 @@ func TestReadOnlyAndRuntimeAssetsRejectEveryWriteEntryPoint(t *testing.T) {
 	}
 }
 
-func TestExactAllowedAssetIsCompiledOnce(t *testing.T) {
+func TestAllowedHostExecutable__UsesCompiledSnapshotWithoutRerunningPolicy(t *testing.T) {
 	dir := t.TempDir()
 	local := filepath.Join(dir, "tool")
 	if err := os.WriteFile(local, []byte("host-program"), 0o755); err != nil {
@@ -661,7 +661,7 @@ func TestExactAllowedAssetIsCompiledOnce(t *testing.T) {
 	}
 }
 
-func TestPinnedExecutableKeepsItsChosenHostInode(t *testing.T) {
+func TestPinnedExecutableAfterReplacement__KeepsChosenInodeAndBytes(t *testing.T) {
 	dir := t.TempDir()
 	program, replacement := filepath.Join(dir, "tool"), filepath.Join(dir, "replacement")
 	if err := os.WriteFile(program, []byte("original"), 0o755); err != nil {
@@ -684,7 +684,7 @@ func TestPinnedExecutableKeepsItsChosenHostInode(t *testing.T) {
 	}
 }
 
-func TestAssetAliasCannotWidenTheCompiledSnapshot(t *testing.T) {
+func TestRuntimePathAliasSymlink__FailsToBuildRoot(t *testing.T) {
 	dir := t.TempDir()
 	real, alias := filepath.Join(dir, "real"), filepath.Join(dir, "alias")
 	if err := os.WriteFile(real, []byte("library"), 0o444); err != nil {
@@ -703,7 +703,7 @@ func TestAssetAliasCannotWidenTheCompiledSnapshot(t *testing.T) {
 // A whole-file lock is asked for as "to the end of the file", which the kernel
 // forwards as End == LLONG_MAX. The node must accept that range and must not
 // report its own descriptor as a conflict.
-func TestLockRangeCoversWholeFileOnTheWire(t *testing.T) {
+func TestWholeFileLockRange__AcceptsEndMaxInt64WithoutSelfConflict(t *testing.T) {
 	dir := t.TempDir()
 	filename := filepath.Join(dir, "session.lock")
 	if err := os.WriteFile(filename, []byte("state"), 0o600); err != nil {
@@ -743,7 +743,7 @@ func TestLockRangeCoversWholeFileOnTheWire(t *testing.T) {
 // A rejected lock must name the kernel's real reason. A negative length makes
 // fcntl answer EINVAL, and reporting that as EIO hides a malformed request
 // behind "input/output error".
-func TestLockRangeRejectsInvalidRangeAsEINVAL(t *testing.T) {
+func TestLockRangeConversion__ReturnsEINVALForMalformedAndZeroForWholeFile(t *testing.T) {
 	if _, errno := lockRange(&fuse.FileLock{Typ: syscall.F_WRLCK, Start: 10, End: 5}); errno != syscall.EINVAL {
 		t.Fatalf("end before start = %v, want EINVAL", errno)
 	}

@@ -12,7 +12,7 @@ import (
 // A target that does not exist on the daemon is an executability error, not a
 // silent retry somewhere else. The request names an absolute path, so neither
 // PATH lookup nor an interpreter can turn it into a different program.
-func TestExecMissingTargetIsAnExecutabilityError(t *testing.T) {
+func TestExecMissingTarget__ReturnsErrorFrameNamingFile(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "no-such-target")
 	frames, err := runClient(t, &proto.ExecReq{
 		Target: target,
@@ -40,7 +40,7 @@ func TestExecMissingTargetIsAnExecutabilityError(t *testing.T) {
 
 // A target that exists but is not executable is refused as well: "the file is
 // there" is not the criterion, "the file can be executed" is.
-func TestExecNonExecutableTargetIsRefused(t *testing.T) {
+func TestExecNonExecutableTarget__ReturnsErrorFrameAndNonZeroExit(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "data")
 	if err := os.WriteFile(target, []byte("not a program"), 0o644); err != nil {
 		t.Fatal(err)

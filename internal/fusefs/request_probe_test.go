@@ -20,7 +20,7 @@ type countingBackend struct {
 	calls [256]atomic.Uint64
 }
 
-func TestProbeExternalRename(t *testing.T) {
+func TestExternalRenameProbe__ReadsNewAfterTTLWhileOldHandleKeepsBytes(t *testing.T) {
 	mount, root, _ := remoteMount(t)
 	name := filepath.Join(root, "document")
 	view := filepath.Join(mount, name)
@@ -60,7 +60,7 @@ func (remote *countingBackend) Do(req *proto.FxReq) (*proto.FxResp, error) {
 	return remote.fsRemote.Do(req)
 }
 
-func TestCountRemoteWalk(t *testing.T) {
+func TestRemoteTreeWalkAtZeroAndOneSecondTTL__ReadsEveryFileAsSmall(t *testing.T) {
 	for _, ttl := range []time.Duration{0, time.Second} {
 		t.Run(ttl.String(), func(t *testing.T) {
 			tree := t.TempDir()

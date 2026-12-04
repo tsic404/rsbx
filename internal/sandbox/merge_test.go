@@ -11,7 +11,7 @@ import (
 // Merging the writable and read-only trees must keep every root, and keep the
 // read-only flag of each. Losing /usr/bin here means the allowlisted commands
 // inside it are no longer local, and an agent cannot inspect its own tree.
-func TestMergeKeepsAllRoots(t *testing.T) {
+func TestMergePaths__KeepsAllRootsAndWritability(t *testing.T) {
 	w, err := paths.New([]string{"/e2e/localrw"}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +45,7 @@ func TestMergeKeepsAllRoots(t *testing.T) {
 // lists are merged. Rebuilding the merged set through the literal path/root
 // constructors would turn it into a literal entry, and a literal entry pins the
 // inode instead of following the name the rule covers.
-func TestMergeKeepsGlobProvenance(t *testing.T) {
+func TestMergePathsWithGlob__KeepsGlobProvenance(t *testing.T) {
 	dir := t.TempDir()
 	home := filepath.Join(dir, "w", "device", "task", "codex-home")
 	if err := os.MkdirAll(home, 0o700); err != nil {

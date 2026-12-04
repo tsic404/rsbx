@@ -14,7 +14,7 @@ import (
 // A session's state is shared by every connection that carries its token, and a
 // command start is announced to all of them with a new epoch while replies stay
 // non-retainable until it finishes.
-func TestSessionAnnouncesCommandStartAndIsVolatileWhileRunning(t *testing.T) {
+func TestSessionCommandStartAndFinish__UpdatesEpochAndRunningState(t *testing.T) {
 	var table sessionTable
 	s := table.acquire("token")
 	if s == nil {
@@ -52,7 +52,7 @@ func TestSessionAnnouncesCommandStartAndIsVolatileWhileRunning(t *testing.T) {
 
 // A connection that drops while an announcement is written is forgotten, so a
 // dead view cannot block or slow the commands of a live one.
-func TestSessionDropsSubscriberThatCannotBeWritten(t *testing.T) {
+func TestSubscriberWriteFailure__SubscriberDropped(t *testing.T) {
 	var table sessionTable
 	s := table.acquire("token")
 	defer table.release("token", s)
@@ -80,7 +80,7 @@ func TestSessionDropsSubscriberThatCannotBeWritten(t *testing.T) {
 
 // Names this session established are recorded on the session, not on one
 // connection, so every connection of the session answers provenance the same.
-func TestSessionCreationLedgerIsSharedAcrossConnections(t *testing.T) {
+func TestTwoConnectionsWithSameToken__ShareCreationLedger(t *testing.T) {
 	var table sessionTable
 	first := table.acquire("token")
 	defer table.release("token", first)
@@ -102,7 +102,7 @@ func TestSessionCreationLedgerIsSharedAcrossConnections(t *testing.T) {
 
 // A filesystem connection that named its session is told when one of that
 // session's commands starts, before the command can change the tree.
-func TestSessionConnectionIsInvalidatedWhenItsCommandStarts(t *testing.T) {
+func TestSessionConnectionOnExecStart__ReceivesInvalidateEpochOne(t *testing.T) {
 	srv := &Server{Logf: func(string, ...any) {}}
 	dir := t.TempDir()
 
@@ -174,7 +174,7 @@ func TestSessionConnectionIsInvalidatedWhenItsCommandStarts(t *testing.T) {
 // A command announces the names it actually changed: a removed name is reported
 // for dropping, an added name becomes the session's own, and a command that
 // changed nothing reports nothing.
-func TestCommandFinishedReconcilesChangedDirectories(t *testing.T) {
+func TestCommandFinishedAfterDirChanges__AnnouncesOnlyRemovedNames(t *testing.T) {
 	var table sessionTable
 	s := table.acquire("token")
 	defer table.release("token", s)
@@ -264,7 +264,7 @@ func TestCommandFinishedReconcilesChangedDirectories(t *testing.T) {
 // after the observation is a different establishment and keeps its provenance:
 // forgetting it would cost the retention C-19 promises for names the daemon
 // itself created.
-func TestForgetCreatedKeepsANameEstablishedAfterTheObservation(t *testing.T) {
+func TestForgetCreatedAfterLaterEstablishment__KeepsNewerRecord(t *testing.T) {
 	var table sessionTable
 	s := table.acquire("token")
 	defer table.release("token", s)
@@ -297,7 +297,7 @@ func TestForgetCreatedKeepsANameEstablishedAfterTheObservation(t *testing.T) {
 // EACCES for a child that is still there. The view drops what it retained, since
 // it may be stale, but the names the daemon itself created keep their records:
 // once the permission is restored they must still be asked for on every query.
-func TestUnreadableDirectoryKeepsItsCreatedRecords(t *testing.T) {
+func TestUnreadableDirectoryDuringComparison__KeepsCreatedRecordsAndAnnounces(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions, so EACCES cannot be produced")
 	}
@@ -364,7 +364,7 @@ func TestUnreadableDirectoryKeepsItsCreatedRecords(t *testing.T) {
 
 // A record created for a directory covers the names below it: when the directory
 // is confirmed gone, its descendants are out of reach with it.
-func TestForgettingAVanishedDirectoryAlsoDropsItsDescendants(t *testing.T) {
+func TestForgetVanishedDirectory__DropsDescendantRecords(t *testing.T) {
 	var table sessionTable
 	s := table.acquire("token")
 	defer table.release("token", s)

@@ -21,7 +21,7 @@ entry = "/usr/bin/bash"
 mount = "/home/u/.rsbx/sandbox"
 `
 
-func TestParse(t *testing.T) {
+func TestParseSampleConfig__PopulatesDaemonAndLocalFields(t *testing.T) {
 	cfg, err := Parse(sample)
 	if err != nil {
 		t.Fatal(err)
@@ -41,19 +41,19 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestParseRejectsUnknownKey(t *testing.T) {
+func TestParseUnknownKey__ReturnsError(t *testing.T) {
 	if _, err := Parse("[local]\nnope = \"x\"\n"); err == nil {
 		t.Fatal("unknown key accepted")
 	}
 }
 
-func TestParseRejectsUnterminatedTable(t *testing.T) {
+func TestParseUnterminatedTableHeader__ReturnsError(t *testing.T) {
 	if _, err := Parse("[local\nallow = []\n"); err == nil {
 		t.Fatal("unterminated table accepted")
 	}
 }
 
-func TestMissingFileYieldsDefaults(t *testing.T) {
+func TestLoadMissingFile__AppliesDefaults(t *testing.T) {
 	cfg, err := Load("/nonexistent/rsbx/config.toml")
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +71,7 @@ func TestMissingFileYieldsDefaults(t *testing.T) {
 
 // The shipped example uses multi-line arrays, because a long allowlist is
 // unreadable on one line. The parser has to accept that form.
-func TestParseMultiLineArray(t *testing.T) {
+func TestParseMultiLineArray__CollectsElementsAndSkipsComments(t *testing.T) {
 	src := `
 [local]
 allow = [
@@ -95,13 +95,13 @@ paths = [
 	}
 }
 
-func TestParseRejectsUnterminatedArray(t *testing.T) {
+func TestParseUnterminatedArray__ReturnsError(t *testing.T) {
 	if _, err := Parse("[local]\nallow = [\n  \"/a\",\n"); err == nil {
 		t.Fatal("unterminated array accepted")
 	}
 }
 
-func TestBalancedIgnoresBracketsInStrings(t *testing.T) {
+func TestBalancedScan__IgnoresQuotedBracketsButRejectsUnclosed(t *testing.T) {
 	if !balanced(`["[a]"]`) {
 		t.Error("brackets inside a string counted")
 	}
@@ -113,7 +113,7 @@ func TestBalancedIgnoresBracketsInStrings(t *testing.T) {
 // Network namespaces are not a configurable capability, so a configuration
 // that still carries the removed setting must fail like any other unknown key
 // instead of being ignored.
-func TestShareNetworkIsRejectedAsUnknown(t *testing.T) {
+func TestParseShareNetworkKey__RejectedAsUnknown(t *testing.T) {
 	_, err := Parse("[sandbox]\nshare_network = true\n")
 	if err == nil {
 		t.Fatal("share_network accepted")
@@ -123,7 +123,7 @@ func TestShareNetworkIsRejectedAsUnknown(t *testing.T) {
 	}
 }
 
-func TestParseUnshareUser(t *testing.T) {
+func TestParseUnshareUserFalse__DisablesWhileDefaultStaysTrue(t *testing.T) {
 	cfg, err := Parse("[sandbox]\nunshare_user = false\n")
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +140,7 @@ func TestParseUnshareUser(t *testing.T) {
 // The [remote] table used to be accepted and never read, so a user who set it
 // saw no effect. It must now be a loud error rather than a silent no-op:
 // rsbxd serves its own native filesystem, so there is nothing to configure.
-func TestRemoteTableIsRejected(t *testing.T) {
+func TestParseRemoteTable__RejectedWithNativeFilesystemMessage(t *testing.T) {
 	_, err := Parse("[remote]\nroot = \"/srv/work\"\n")
 	if err == nil {
 		t.Fatal("[remote] accepted")
@@ -152,7 +152,7 @@ func TestRemoteTableIsRejected(t *testing.T) {
 
 // sandbox.share was renamed to sandbox.cache; the old name must not silently
 // configure something else.
-func TestOldShareKeyIsRejected(t *testing.T) {
+func TestParseOldShareKey__RejectedNamingCache(t *testing.T) {
 	_, err := Parse("[sandbox]\nshare = \"/tmp/x\"\n")
 	if err == nil {
 		t.Fatal("sandbox.share accepted")
@@ -162,7 +162,7 @@ func TestOldShareKeyIsRejected(t *testing.T) {
 	}
 }
 
-func TestTheRemoteKeysAreGone(t *testing.T) {
+func TestParseSandboxRemoteKey__RejectedWithNativeFilesystemMessage(t *testing.T) {
 	_, err := Parse("[sandbox]\nremote = \"/srv/work\"\n")
 	if err == nil {
 		t.Fatal("sandbox.remote accepted")

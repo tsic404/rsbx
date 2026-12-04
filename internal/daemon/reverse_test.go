@@ -108,7 +108,7 @@ func exerciseStubCall(t *testing.T, channel net.Conn, socket string) {
 // even when the environment hands it a relative temp directory. A relative
 // TMPDIR used to produce "relative/rsbx-stub-xxxx/session.sock", which the stub
 // rejected as "missing absolute RSBX_STUB_SOCKET" although the channel was up.
-func TestReverseHandshakePublishesAbsoluteSocketUnderRelativeTMPDIR(t *testing.T) {
+func TestReverseHandshakeUnderRelativeTMPDIR__PublishesAbsoluteSocket(t *testing.T) {
 	base := socketTestRoot(t)
 	resolved, err := filepath.EvalSymlinks(base)
 	if err != nil {
@@ -149,7 +149,7 @@ func TestReverseHandshakePublishesAbsoluteSocketUnderRelativeTMPDIR(t *testing.T
 // path would name a directory MkdirTemp never created. The published socket and
 // the cleanup must both stay on the actual directory, and nothing may be left
 // behind after the handshake.
-func TestReverseHandshakeCleansTheDirectoryItCreatedUnderSymlinkedTMPDIR(t *testing.T) {
+func TestReverseHandshakeUnderSymlinkedTMPDIR__UsesKernelPathAndCleansCreatedDir(t *testing.T) {
 	base := socketTestRoot(t)
 	resolved, err := filepath.EvalSymlinks(base)
 	if err != nil {
@@ -212,7 +212,7 @@ func TestReverseHandshakeCleansTheDirectoryItCreatedUnderSymlinkedTMPDIR(t *test
 // the created directory correctly. Expanding it would only lengthen the socket
 // path, so an alias that fits must keep fitting: the handshake, a stub
 // connection through it and the cleanup all stay on the alias.
-func TestReverseHandshakeKeepsShortAbsoluteTMPDIRAlias(t *testing.T) {
+func TestReverseHandshakeWithShortTMPDIRAlias__KeepsAliasPath(t *testing.T) {
 	root := socketTestRoot(t)
 	// The target is long enough that its own "session.sock" would not fit a
 	// unix socket path, while the alias keeps it well inside the limit.

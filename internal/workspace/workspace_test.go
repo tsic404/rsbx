@@ -72,7 +72,7 @@ func seedTree(t *testing.T) string {
 	return seed
 }
 
-func TestEnsureWritesSeedIntoTheDaemonTree(t *testing.T) {
+func TestEnsureSeededTree__CopiesEntriesModesAndLinksIntoWorkspace(t *testing.T) {
 	fs := daemonFS(t)
 	remote := t.TempDir()
 	seed := seedTree(t)
@@ -121,7 +121,7 @@ func TestEnsureWritesSeedIntoTheDaemonTree(t *testing.T) {
 	}
 }
 
-func TestEnsureCopiesFilesLargerThanOneChunk(t *testing.T) {
+func TestEnsureSeedFileLargerThanChunk__CopiesAllBytes(t *testing.T) {
 	fs := daemonFS(t)
 	seed := t.TempDir()
 	big := make([]byte, 2*1024*1024+123)
@@ -144,7 +144,7 @@ func TestEnsureCopiesFilesLargerThanOneChunk(t *testing.T) {
 	}
 }
 
-func TestEnsureKeepsAgentProductsAndRestoresSeed(t *testing.T) {
+func TestEnsureRerunAfterAgentEdits__KeepsProductAndRestoresSeed(t *testing.T) {
 	fs := daemonFS(t)
 	seed := seedTree(t)
 	ws := filepath.Join(t.TempDir(), "ws")
@@ -173,7 +173,7 @@ func TestEnsureKeepsAgentProductsAndRestoresSeed(t *testing.T) {
 
 // A read-only seeded file must not make the next initialization fail: the
 // seed's own mode is applied after the write, so a rerun has to reopen it.
-func TestEnsureRewritesReadOnlySeededFile(t *testing.T) {
+func TestEnsureReadOnlySeedFile__RerunSucceedsAndKeepsMode0444(t *testing.T) {
 	fs := daemonFS(t)
 	seed := t.TempDir()
 	if err := os.WriteFile(filepath.Join(seed, "readonly.txt"), []byte("one\n"), 0o644); err != nil {
@@ -203,7 +203,7 @@ func TestEnsureRewritesReadOnlySeededFile(t *testing.T) {
 
 // A directory seeded read-only must accept children added by a later seed:
 // the seed's mode is a final state, not a barrier to initialization.
-func TestEnsureAddsChildrenToReadOnlySeededDirectories(t *testing.T) {
+func TestEnsureReadOnlySeedDirectoryWithNewChild__AddsChildAndKeepsMode0555(t *testing.T) {
 	fs := daemonFS(t)
 	seed := t.TempDir()
 	locked := filepath.Join(seed, "locked")
@@ -249,7 +249,7 @@ func TestEnsureAddsChildrenToReadOnlySeededDirectories(t *testing.T) {
 
 // A seed path may itself be a symlink to the directory; that symlink names
 // the seed, while links inside the seed are still copied as links.
-func TestEnsureFollowsSeedRootSymlink(t *testing.T) {
+func TestEnsureSeedRootSymlink__CreatesRealDirectoryWithSeedContent(t *testing.T) {
 	fs := daemonFS(t)
 	real := seedTree(t)
 	alias := filepath.Join(t.TempDir(), "task")
@@ -276,7 +276,7 @@ func TestEnsureFollowsSeedRootSymlink(t *testing.T) {
 	}
 }
 
-func TestEnsureRefusesLocalPrivateMaterial(t *testing.T) {
+func TestEnsureSeedInsideLocalTree__RefusesAsLocal(t *testing.T) {
 	fs := daemonFS(t)
 	private := t.TempDir()
 	seed := filepath.Join(private, "task")
@@ -300,7 +300,7 @@ func TestEnsureRefusesLocalPrivateMaterial(t *testing.T) {
 	}
 }
 
-func TestEnsureRefusesLocalTreeInsideSeed(t *testing.T) {
+func TestEnsureSeedContainsLocalTree__RefusesAsLocal(t *testing.T) {
 	fs := daemonFS(t)
 	seed := t.TempDir()
 	nested := filepath.Join(seed, ".multica")
@@ -321,7 +321,7 @@ func TestEnsureRefusesLocalTreeInsideSeed(t *testing.T) {
 	}
 }
 
-func TestEnsureResolvesLocalTreeAliases(t *testing.T) {
+func TestEnsureSeedReachedViaLocalAlias__RefusesAsLocal(t *testing.T) {
 	fs := daemonFS(t)
 	private := t.TempDir()
 	aliasDir := t.TempDir()
@@ -340,7 +340,7 @@ func TestEnsureResolvesLocalTreeAliases(t *testing.T) {
 	}
 }
 
-func TestEnsureRefusesWorkspaceInLocalTree(t *testing.T) {
+func TestEnsureWorkspaceInsideLocalTree__RefusesAsLocal(t *testing.T) {
 	fs := daemonFS(t)
 	private := t.TempDir()
 	local, err := paths.New([]string{private}, false)
@@ -353,7 +353,7 @@ func TestEnsureRefusesWorkspaceInLocalTree(t *testing.T) {
 	}
 }
 
-func TestEnsureRefusesMissingStartDirectory(t *testing.T) {
+func TestEnsureMissingStartDirectory__RefusesWithoutCreatingIt(t *testing.T) {
 	fs := daemonFS(t)
 	ws := filepath.Join(t.TempDir(), "absent")
 	err := workspace.Ensure(fs, workspace.Spec{Path: ws})
@@ -365,7 +365,7 @@ func TestEnsureRefusesMissingStartDirectory(t *testing.T) {
 	}
 }
 
-func TestEnsureRefusesNonDirectoryStart(t *testing.T) {
+func TestEnsureStartPathIsRegularFile__ErrorsNotADirectory(t *testing.T) {
 	fs := daemonFS(t)
 	ws := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(ws, []byte("x"), 0o644); err != nil {
@@ -377,7 +377,7 @@ func TestEnsureRefusesNonDirectoryStart(t *testing.T) {
 	}
 }
 
-func TestEnsureRefusesSpecialFiles(t *testing.T) {
+func TestEnsureSeedContainsFIFO__RefusesSpecialFile(t *testing.T) {
 	fs := daemonFS(t)
 	seed := t.TempDir()
 	if err := syscall.Mkfifo(filepath.Join(seed, "pipe"), 0o600); err != nil {
@@ -389,7 +389,7 @@ func TestEnsureRefusesSpecialFiles(t *testing.T) {
 	}
 }
 
-func TestEnsureDoesNotFollowSeedSymlinks(t *testing.T) {
+func TestEnsureSeedSymlinkToAbsolutePath__CopiesLinkNotTarget(t *testing.T) {
 	fs := daemonFS(t)
 	seed := t.TempDir()
 	if err := os.Symlink("/etc/passwd", filepath.Join(seed, "secret")); err != nil {
@@ -412,7 +412,7 @@ func TestEnsureDoesNotFollowSeedSymlinks(t *testing.T) {
 	}
 }
 
-func TestEnsureRefusesRelativePaths(t *testing.T) {
+func TestEnsureRelativeOrEmptyPaths__RejectsSpec(t *testing.T) {
 	fs := daemonFS(t)
 	for _, spec := range []workspace.Spec{
 		{Path: "relative/ws"},
@@ -428,7 +428,7 @@ func TestEnsureRefusesRelativePaths(t *testing.T) {
 // The daemon's tree and this machine's tree are different filesystems. Their
 // paths must never be compared: the same spelling, or one containing the
 // other, says nothing about whether the content is the same.
-func TestValidateKeepsTheTwoMachinesApart(t *testing.T) {
+func TestValidateDaemonPathSharingClientSeedSpelling__Accepts(t *testing.T) {
 	base := t.TempDir()
 	seed := filepath.Join(base, "tasks", "17")
 	if err := os.MkdirAll(seed, 0o755); err != nil {
@@ -447,7 +447,7 @@ func TestValidateKeepsTheTwoMachinesApart(t *testing.T) {
 
 // A daemon path is not resolved through this machine's filesystem: only the
 // written path decides which source the sandbox view serves.
-func TestValidateDoesNotResolveTheDaemonPath(t *testing.T) {
+func TestValidateDaemonPathThroughClientSymlink__AcceptsWithoutResolving(t *testing.T) {
 	private := t.TempDir()
 	alias := filepath.Join(t.TempDir(), "agent")
 	if err := os.Symlink(private, alias); err != nil {
@@ -464,7 +464,7 @@ func TestValidateDoesNotResolveTheDaemonPath(t *testing.T) {
 
 // Initialization terminates even when the names nest on one machine: the
 // seed listing is fixed before the daemon's tree changes.
-func TestEnsureAcceptsWorkspaceNestedUnderTheSeedName(t *testing.T) {
+func TestEnsureWorkspaceNestedUnderSeed__CompletesWithoutRecursing(t *testing.T) {
 	fs := daemonFS(t)
 	seed := t.TempDir()
 	if err := os.WriteFile(filepath.Join(seed, "AGENTS.md"), []byte("seed\n"), 0o644); err != nil {
@@ -485,7 +485,7 @@ func TestEnsureAcceptsWorkspaceNestedUnderTheSeedName(t *testing.T) {
 // The seed is read on this machine, so a rule that reaches it only through an
 // alias still describes private local material. Comparing the literal spelling
 // would accept the spec and then send the seed to the daemon.
-func TestValidateSeedUsesResolvedLocalPath(t *testing.T) {
+func TestValidateSeedReachableOnlyThroughAlias__RefusesNamingSeed(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
 	seed := filepath.Join(real, "sessions", "s1")
@@ -523,7 +523,7 @@ func TestValidateSeedUsesResolvedLocalPath(t *testing.T) {
 // they match the rule's resolved local coordinate, so the old canonical check
 // refused them, but they do not match the written view rule, so the daemon owns
 // them and the session must start.
-func TestValidateRemoteWorkspaceUsesLiteralLocalPattern(t *testing.T) {
+func TestValidateRemotePathMatchingOnlyCanonicalLocalRule__Accepts(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
 	if err := os.MkdirAll(filepath.Join(real, "sessions", "s1"), 0o755); err != nil {
