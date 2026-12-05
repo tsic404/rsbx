@@ -203,9 +203,10 @@ check_dynamic_workspace_conflict_is_refused(){
 # mount are already live (the Multica daemon does this on the client). The
 # agent's later open/stat/write must be local and produce no file RPC.
 check_daemon_creates_home_after_mount(){
-  local log=/tmp/acc-fs-post-mount-real.log marker=$WORKDIR/mounted-marker n
+  local log=/tmp/acc-fs-post-mount-real.log out=/tmp/acc-real-out rcfile=/tmp/acc-real-rc
+  local marker=$WORKDIR/mounted-marker n
   prepare_sides || return 1
-  acc_exec "rm -f $log"
+  acc_exec "rm -f $log $out $rcfile"
   put_script "$ACC_DAEMON" "$WORKDIR/acc-post-mount-real.sh" "#!/bin/bash
 set -eu
 printf mounted > '$marker'
@@ -221,7 +222,7 @@ exec {fh}<&-
 printf '%s\n' \"\$b\" > '$HOME_DIR/agent.txt'
 " || return 1
   docker exec -d "$ACC_CLIENT" /bin/bash -c \
-    "ACC_FS_DBG=$log timeout $ACC_SESSION_TIMEOUT /usr/local/bin/rsbx -config $cfg -- /bin/bash $WORKDIR/acc-post-mount-real.sh > /tmp/acc-real-out 2>&1"
+    "ACC_FS_DBG=$log timeout $ACC_SESSION_TIMEOUT /usr/local/bin/rsbx -config $cfg -- /bin/bash $WORKDIR/acc-post-mount-real.sh > $out 2>&1; echo \$? > $rcfile"
   local i
   for i in $(seq 1 200); do
     acc_daemon "test -e $(printf '%q' "$marker")" >/dev/null 2>&1 && break
@@ -231,8 +232,17 @@ printf '%s\n' \"\$b\" > '$HOME_DIR/agent.txt'
     || { echo "    session/mount did not become live"; return 1; }
   # The mount is live; now the client host creates the home after mount.
   acc_exec "mkdir -p $(printf '%q' "$HOME_DIR") && printf '%s\n' '$SECRET' > $(printf '%q' "$HOME_DIR/state.txt")"
-  acc_wait_file /tmp/acc-real-out 600 || { echo "    real-timing session did not finish"; return 1; }
-  local out; out=$(acc_exec "cat /tmp/acc-real-out")
+  # `$out` is created by the redirection before rsbx starts and becomes non-empty
+  # at the script's first printf, so it does not mark the end of the script: the
+  # last write (agent.txt) may still be pending and the read below would race it.
+  # The exit-status file is written only after rsbx, and therefore the agent
+  # script, has exited. Waiting for it is the observable completion point; the
+  # tick count covers the same session timeout, it does not extend it.
+  local ticks=$(( ACC_SESSION_TIMEOUT * 10 + 100 ))
+  acc_wait_file "$rcfile" "$ticks" || { echo "    real-timing session did not finish"; return 1; }
+  local rc; rc=$(acc_exec "cat $rcfile" 2>/dev/null)
+  [ "$rc" = 0 ] || { echo "    real-timing session exited $rc"; acc_exec "cat $out" | sed 's/^/    /'; return 1; }
+  out=$(acc_exec "cat $out")
   printf '%s\n' "$out" | sed 's/^/    /'
   printf '%s\n' "$out" | grep -qx "$SECRET" \
     || { echo "    later-created home was not read locally"; return 1; }
