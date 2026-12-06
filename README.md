@@ -155,6 +155,17 @@ The client needs `--privileged` (or `--cap-add SYS_ADMIN` plus an unprivileged
 user namespace) and `/dev/fuse`: it mounts the sandbox root and runs programs
 inside it. The daemon needs neither.
 
+The image also carries the musl runtime — `/lib/ld-musl-x86_64.so.1`, its
+`libc.musl-x86_64.so.1` soname, and musl's `libstdc++.so.6` and
+`libgcc_s.so.1` — beside Debian's glibc pair. Coding agents are published
+musl-linked, and the client resolves a local program's loader and libraries
+before it starts: a carrier without this runtime downloads the artifact and
+then refuses it at the loader.
+
+The released image never rebuilds `ldconfig`'s cache after copying them; a
+derived image that does would fold this group into the glibc cache too, and a
+glibc binary asking for `libstdc++.so.6` could then be handed the musl build.
+
 The two ends are separate disposable containers sharing a socket volume; see
 CI below.
 
