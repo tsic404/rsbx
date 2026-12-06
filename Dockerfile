@@ -33,6 +33,17 @@ RUN apk add --no-cache fuse3
 ENTRYPOINT ["go"]
 CMD ["test", "./..."]
 
+# ---- musl runtime ----------------------------------------------------------
+# Frozen Agent CLI artifacts are musl-linked: omp 19.4.0's ELF names
+# /lib/ld-musl-x86_64.so.1 as its program interpreter and links libstdc++.so.6
+# plus libc.musl-x86_64.so.1. The carrier's own glibc answers neither, so a Job
+# that verifies the download and then starts the artifact dies at the loader
+# and never registers. Take the runtime from the distribution that built those
+# artifacts and put it where the musl loader looks (/lib and /usr/lib), beside
+# glibc's multiarch pair rather than inside it.
+FROM alpine:3.22 AS musl-runtime
+RUN apk add --no-cache libstdc++ libgcc
+
 # ---- runtime --------------------------------------------------------------
 # A client needs fuse3 (the mount) and the agent toolchain the configuration
 # allows to run locally. There is no bwrap: the client mounts its own
@@ -44,6 +55,15 @@ RUN apt-get update \
       fuse3 ca-certificates \
       coreutils findutils grep sed gawk tar diffutils \
  && rm -rf /var/lib/apt/lists/*
+
+# The carrier keeps the runtime the frozen Agent CLI artifacts link; a Job that
+# ships only Debian's glibc pair cannot start them.
+COPY --from=musl-runtime /lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
+COPY --from=musl-runtime /usr/lib/libstdc++.so.6 /usr/lib/libstdc++.so.6
+COPY --from=musl-runtime /usr/lib/libgcc_s.so.1 /usr/lib/libgcc_s.so.1
+# The soname libstdc++ resolves through, shipped by musl as a link to the
+# loader itself.
+RUN ln -s /lib/ld-musl-x86_64.so.1 /lib/libc.musl-x86_64.so.1
 
 COPY --from=build /out/ /usr/local/bin/
 COPY config.example.toml /etc/rsbx/config.toml
