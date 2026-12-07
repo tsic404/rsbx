@@ -898,25 +898,22 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 	if h.rhandle == 0 {
 		return nil, syscall.EBADF
 	}
-	read := 0
-	for read < len(dest) {
-		chunk := min(len(dest)-read, int(proto.MaxIO))
-		resp, err := h.lay.Remote.Do(&proto.FxReq{Op: proto.FxPread, Handle: h.rhandle, Offset: off + int64(read), Size: uint32(chunk)})
-		if err != nil {
-			return nil, errnoFromErr(err)
-		}
-		if resp == nil || len(resp.Data) > chunk {
-			return nil, syscall.EIO
-		}
-		if resp.Errno != 0 {
-			return nil, syscall.Errno(resp.Errno)
-		}
-		read += copy(dest[read:], resp.Data)
-		if len(resp.Data) < chunk {
-			break
-		}
+	// The mount sets max_read to proto.MaxIO, so the kernel asks for at most one
+	// reply's worth per request: dest needs no refill loop and the reply's bytes
+	// are handed back as they arrived. The frame that carried them belongs to
+	// this reply alone, so nothing can reuse them under the caller.
+	size := min(len(dest), int(proto.MaxIO))
+	resp, err := h.lay.Remote.Do(&proto.FxReq{Op: proto.FxPread, Handle: h.rhandle, Offset: off, Size: uint32(size)})
+	if err != nil {
+		return nil, errnoFromErr(err)
 	}
-	return fuse.ReadResultData(dest[:read]), 0
+	if resp == nil || len(resp.Data) > size {
+		return nil, syscall.EIO
+	}
+	if resp.Errno != 0 {
+		return nil, syscall.Errno(resp.Errno)
+	}
+	return fuse.ReadResultData(resp.Data), 0
 }
 
 func (n *Node) Write(ctx context.Context, f fs.FileHandle, data []byte, off int64) (uint32, syscall.Errno) {

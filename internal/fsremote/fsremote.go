@@ -787,13 +787,18 @@ func (s *Server) fxPread(req *proto.FxReq) *proto.FxResp {
 	if req.Size > proto.MaxIO {
 		return errResp(req.ID, syscall.EINVAL)
 	}
-	buf := make([]byte, int(req.Size))
+	bufp := takeReadBuf(int(req.Size))
+	buf := (*bufp)[:req.Size]
 	n, err := f.f.ReadAt(buf, req.Offset)
 	if n > 0 || err == nil || errors.Is(err, io.EOF) {
 		// EOF is a successful, empty read; a short read keeps the bytes the
-		// kernel returned.
-		return &proto.FxResp{ID: req.ID, Kind: proto.KData, Data: buf[:n], Count: uint32(n), Handle: req.Handle}
+		// kernel returned. The transport releases the buffer once it has
+		// written the reply.
+		resp := &proto.FxResp{ID: req.ID, Kind: proto.KData, Data: buf[:n], Count: uint32(n), Handle: req.Handle}
+		resp.Release = func() { putReadBuf(bufp) }
+		return resp
 	}
+	putReadBuf(bufp)
 	return errResp(req.ID, err)
 }
 
@@ -1257,4 +1262,42 @@ func parseTimespec(arg string) ([2]syscall.Timespec, error) {
 		ts[i] = syscall.Timespec{Sec: v / 1_000_000_000, Nsec: v % 1_000_000_000}
 	}
 	return ts, nil
+}
+
+// readBufs recycles the buffers a Pread fills. A fresh payload-sized slice is
+// faulted in and zeroed before the kernel writes file bytes into it, then
+// becomes garbage the collector must trace; a sequential read repeats the same
+// sizes, so a size-classed pool keeps the pages warm instead of paying that per
+// request. A request may hold its buffer until the reply has been written, so
+// only the transport returns it.
+const (
+	minReadBufShift = 10 // 1 KiB
+	maxReadBufShift = 20 // proto.MaxIO
+)
+
+var readBufs [maxReadBufShift - minReadBufShift + 1]sync.Pool
+
+func readBufShift(size int) int {
+	shift := minReadBufShift
+	for 1<<shift < size {
+		shift++
+	}
+	return shift
+}
+
+func takeReadBuf(size int) *[]byte {
+	shift := readBufShift(size)
+	if v := readBufs[shift-minReadBufShift].Get(); v != nil {
+		return v.(*[]byte)
+	}
+	buf := make([]byte, 1<<shift)
+	return &buf
+}
+
+func putReadBuf(bufp *[]byte) {
+	shift := readBufShift(cap(*bufp))
+	if 1<<shift != cap(*bufp) {
+		return
+	}
+	readBufs[shift-minReadBufShift].Put(bufp)
 }

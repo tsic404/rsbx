@@ -270,7 +270,7 @@ func (c *FS) Do(req *proto.FxReq) (*proto.FxResp, error) {
 		c.wmu.Unlock()
 		return nil, net.ErrClosed
 	}
-	werr := proto.WriteFrame(conn, proto.TFxReq, req.Encode())
+	werr := proto.WriteFxReq(conn, req)
 	c.wmu.Unlock()
 	if werr != nil {
 		// A refused peer says why in its last readable bytes, so give the

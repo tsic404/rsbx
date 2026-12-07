@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 )
 
 const (
@@ -145,27 +146,7 @@ type Frame struct {
 }
 
 func WriteFrame(w io.Writer, typ byte, p []byte) error {
-	if len(p) > MaxFrame {
-		return fmt.Errorf("frame too large (%d bytes)", len(p))
-	}
-	var h [5]byte
-	binary.BigEndian.PutUint32(h[:4], uint32(len(p)))
-	h[4] = typ
-	if len(p) <= smallFSFramePayload && (typ == TFxReq || typ == TFxResp) {
-		frame := make([]byte, len(h)+len(p))
-		copy(frame, h[:])
-		copy(frame[len(h):], p)
-		written, err := w.Write(frame)
-		if err == nil && written != len(frame) {
-			return io.ErrShortWrite
-		}
-		return err
-	}
-	if _, err := w.Write(h[:]); err != nil {
-		return err
-	}
-	_, err := w.Write(p)
-	return err
+	return writeFrameParts(w, typ, p)
 }
 
 func ReadFrame(r io.Reader) (Frame, error) {
@@ -433,12 +414,23 @@ type FxReq struct {
 
 func (r *FxReq) Encode() []byte {
 	var e Enc
+	r.encodePrefix(&e)
+	e.Raw(r.Data)
+	r.encodeTail(&e)
+	return e.B
+}
+
+// encodePrefix writes everything that precedes the Data body.
+func (r *FxReq) encodePrefix(e *Enc) {
 	e.U32(r.ID)
 	e.U8(r.Op)
 	e.Str(r.Path)
 	e.Str(r.Arg)
 	e.U32(uint32(len(r.Data)))
-	e.Raw(r.Data)
+}
+
+// encodeTail writes the fields every request carries after its body.
+func (r *FxReq) encodeTail(e *Enc) {
 	e.U64(r.Handle)
 	e.U64(uint64(r.Offset))
 	e.U32(r.Size)
@@ -455,7 +447,6 @@ func (r *FxReq) Encode() []byte {
 	} else {
 		e.U8(0)
 	}
-	return e.B
 }
 
 func DecodeFxReq(p []byte) (*FxReq, error) {
@@ -516,6 +507,11 @@ type FxResp struct {
 	DirIno  uint64
 	// Lock reports the conflicting lock for FxGetlk, if any.
 	Lock *LockInfo
+	// Release, when set, returns Data's backing buffer to whoever owns it. The
+	// transport calls it once the frame carrying Data has been written; it is
+	// never part of the wire format and a reply the receiver keeps may leave it
+	// nil.
+	Release func()
 }
 
 // LockInfo describes one byte-range lock in FUSE's terms.
@@ -528,11 +524,23 @@ type LockInfo struct {
 
 func (r *FxResp) Encode() []byte {
 	var e Enc
+	r.encodePrefix(&e)
+	if r.Kind == KData {
+		e.Raw(r.Data)
+	}
+	r.encodeTail(&e)
+	return e.B
+}
+
+// encodePrefix writes everything that precedes the KData payload. Every other
+// kind carries its body here, so a reply that is not KData is fully described
+// by the prefix.
+func (r *FxResp) encodePrefix(e *Enc) {
 	e.U32(r.ID)
 	e.U8(r.Kind)
 	switch r.Kind {
 	case KStat, KHandle:
-		r.Attr.encode(&e)
+		r.Attr.encode(e)
 	case KLink:
 		e.Str(string(r.Data))
 	case KDir:
@@ -540,7 +548,7 @@ func (r *FxResp) Encode() []byte {
 		for _, it := range r.Ents {
 			e.Str(it.Name)
 			e.U32(it.Mode)
-			it.Attr.encode(&e)
+			it.Attr.encode(e)
 			if it.Created {
 				e.U8(1)
 			} else {
@@ -549,12 +557,15 @@ func (r *FxResp) Encode() []byte {
 		}
 	case KData:
 		e.U32(uint32(len(r.Data)))
-		e.Raw(r.Data)
 	case KErr:
 		e.Str(r.Err)
 	case KOk:
 		// Count and optional Lock are in the fixed tail below.
 	}
+}
+
+// encodeTail writes the fields every reply carries after its body.
+func (r *FxResp) encodeTail(e *Enc) {
 	e.U64(r.Handle)
 	e.U32(r.Count)
 	e.U32(r.Errno)
@@ -581,7 +592,85 @@ func (r *FxResp) Encode() []byte {
 	e.Str(r.DirPath)
 	e.U64(r.DirDev)
 	e.U64(r.DirIno)
-	return e.B
+}
+
+// WriteFxResp writes one reply frame. A KData reply's bytes travel from the
+// buffer that produced them straight into the frame, so a read is not copied
+// into a frame-sized buffer on the way out.
+func WriteFxResp(w io.Writer, r *FxResp) error {
+	if r.Kind != KData {
+		return WriteFrame(w, TFxResp, r.Encode())
+	}
+	prefix, payload, tail := r.frameParts()
+	return writeFrameParts(w, TFxResp, prefix, payload, tail)
+}
+
+// frameParts splits a KData reply into the bytes before its payload and the
+// fixed tail after it. The payload aliases r.Data.
+func (r *FxResp) frameParts() (prefix, payload, tail []byte) {
+	var pre Enc
+	r.encodePrefix(&pre)
+	var suf Enc
+	r.encodeTail(&suf)
+	return pre.B, r.Data, suf.B
+}
+
+// WriteFxReq writes one request frame. A large write body travels from the
+// caller's buffer straight into the frame instead of being copied into it.
+func WriteFxReq(w io.Writer, r *FxReq) error {
+	if len(r.Data) <= smallFSFramePayload {
+		return WriteFrame(w, TFxReq, r.Encode())
+	}
+	var pre Enc
+	r.encodePrefix(&pre)
+	var suf Enc
+	r.encodeTail(&suf)
+	return writeFrameParts(w, TFxReq, pre.B, r.Data, suf.B)
+}
+
+// writeFrameParts writes one frame whose payload is the concatenation of parts.
+// The parts are not joined: a connection that supports gathered writes sends
+// them in one syscall, so a body that already exists somewhere else never
+// passes through a frame buffer. Small filesystem frames take the one-alloc
+// path instead, since a gather would cost more than the copy it saves.
+func writeFrameParts(w io.Writer, typ byte, parts ...[]byte) error {
+	total := 0
+	for _, p := range parts {
+		if len(p) == 0 {
+			continue
+		}
+		total += len(p)
+	}
+	if total > MaxFrame {
+		return fmt.Errorf("frame too large (%d bytes)", total)
+	}
+	if total <= smallFSFramePayload && (typ == TFxReq || typ == TFxResp) {
+		frame := make([]byte, 5, 5+total)
+		binary.BigEndian.PutUint32(frame[:4], uint32(total))
+		frame[4] = typ
+		for _, p := range parts {
+			frame = append(frame, p...)
+		}
+		written, err := w.Write(frame)
+		if err == nil && written != len(frame) {
+			return io.ErrShortWrite
+		}
+		return err
+	}
+	var h [5]byte
+	binary.BigEndian.PutUint32(h[:4], uint32(total))
+	h[4] = typ
+	bufs := make(net.Buffers, 0, len(parts)+1)
+	bufs = append(bufs, h[:])
+	bufs = append(bufs, parts...)
+	n, err := bufs.WriteTo(w)
+	if err != nil {
+		return err
+	}
+	if n != int64(5+total) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 func DecodeFxResp(p []byte) (*FxResp, error) {
@@ -602,8 +691,12 @@ func DecodeFxResp(p []byte) (*FxResp, error) {
 			r.Ents = append(r.Ents, DirEntry{Name: name, Mode: mode, Attr: attr, Created: created})
 		}
 	case KData:
+		// The payload aliases the frame buffer the reader just allocated for
+		// this one reply, so taking a copy here would double every read's
+		// memory traffic for no isolation: the frame is not reused, and
+		// nothing downstream writes to the bytes.
 		n := int(d.U32())
-		r.Data = append([]byte(nil), d.Raw(n)...)
+		r.Data = d.Raw(n)
 	case KErr:
 		r.Err = d.Str()
 	}
