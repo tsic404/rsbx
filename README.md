@@ -251,11 +251,27 @@ credential flow.
 
 ## Limits worth knowing
 
-* **File metadata and data follow the daemon.** Entry and attribute caching
-  are disabled (zero timeouts), so a lookup or `stat` is a daemon answer each
-  time; there is no page cache whose reads can outlive a daemon-side
-  replacement. Handles keep their original inode identity across
-  rename/unlink.
+* **File metadata is kept briefly; file data is not.** A resolution, `stat` or
+  directory listing that came from the daemon is retained by the sandbox's own
+  view for one second, counted from the answer; a repeat inside that window
+  does not reach the daemon. The kernel is given no timeout for these answers,
+  so it asks the view every time and the view decides, and a lost connection
+  fails a lookup instead of answering from what was kept. Answers the view
+  produces from this machine are the other way round: the kernel keeps their
+  attributes for the same second, and everything served read-only — local
+  read-only trees, structural directories, links and fixed synthetic paths —
+  keeps its entries there too. No daemon answer can go stale in any of that.
+  File contents are never retained: every read is served by the daemon from
+  the descriptor that was opened, with no page cache in between, so a file
+  replaced on the daemon is read new once the metadata window has passed, and
+  an already-open handle keeps the inode it opened. A name the daemon reports
+  as absent is not remembered. A name the sandbox established itself — a
+  create, `mkdir`, `unlink`, `rmdir`, `rename`, `link` or `symlink` it carried
+  out on the caller's behalf — is not retained, so those deletions and renames
+  show on the next query. A name created by a command's own process is outside
+  that accounting: the daemon cannot tell who made it, so it is an ordinary
+  positive entry, kept for its second like any other. Handles keep their
+  original inode identity across rename/unlink.
 * **Anonymous executable descriptors have no remote pathname.** `execveat`
   with `AT_EMPTY_PATH` on a deleted or unreachable descriptor fails explicitly;
   uploading unknown local bytes into a command would violate the boundary
