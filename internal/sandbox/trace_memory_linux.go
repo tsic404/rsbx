@@ -78,6 +78,29 @@ func traceRead(pid int, addr uint64, dst []byte) error {
 	return nil
 }
 
+// traceWrite is the write-side twin of traceRead. PTRACE_POKEDATA moves one
+// machine word per request, so a captured exec image of a few kilobytes costs
+// hundreds of syscalls; the same bytes through one process_vm_writev are a
+// single call. Both carry the supervisor's own authority while every
+// descendant is stopped, so the bulk path is a transport change, not a
+// widening of what may be written.
+func traceWrite(pid int, addr uint64, src []byte) error {
+	if len(src) == 0 {
+		return nil
+	}
+	local := unix.Iovec{Base: &src[0]}
+	local.SetLen(len(src))
+	n, err := unix.ProcessVMWritev(pid, []unix.Iovec{local}, []unix.RemoteIovec{{Base: uintptr(addr), Len: len(src)}}, 0)
+	if err == nil && n == len(src) {
+		return nil
+	}
+	n, err = unix.PtracePokeData(pid, uintptr(addr), src)
+	if err != nil || n != len(src) {
+		return unix.EFAULT
+	}
+	return nil
+}
+
 func (r *traceReader) string(addr uint64, limit int) (string, error) {
 	if addr == 0 {
 		return "", unix.EFAULT
@@ -242,8 +265,7 @@ func (m *execMemory) retarget(pid int, path string) error {
 	}
 	clear(m.bytes[:maxExecPath])
 	copy(m.bytes, path)
-	n, err := unix.PtracePokeData(pid, uintptr(m.base), m.bytes[:maxExecPath])
-	if err != nil || n != maxExecPath {
+	if err := traceWrite(pid, m.base, m.bytes[:maxExecPath]); err != nil {
 		return fmt.Errorf("write immutable exec path: %w", err)
 	}
 	return nil

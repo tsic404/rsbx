@@ -39,6 +39,16 @@ var errTraceeExit = errors.New("tracee exited during exec interception")
 // remain.
 func traceeGone(err error) bool { return errors.Is(err, unix.ESRCH) }
 
+// traceeVanished reports whether a procfs read failed because the task was
+// reaped while the supervisor was working on it. A task that has exited but
+// not been reaped is still a readable zombie; once the waiter reaps it the
+// entry disappears, and procfs answers ESRCH ("no such process") or ENOENT.
+// Either means the interception has no subject left: the exit report the
+// waiter already captured carries the status, so the session continues.
+func traceeVanished(err error) bool {
+	return errors.Is(err, unix.ESRCH) || errors.Is(err, os.ErrNotExist)
+}
+
 type traceTask struct {
 	pid            int
 	stopped        bool
@@ -100,9 +110,25 @@ type tracer struct {
 	entryExited bool
 	code        int
 	signals     chan os.Signal
-	tick        *time.Ticker
-	deadline    time.Time
-	killed      bool
+	// reports carries every wait4 result from the single waiting thread. The
+	// supervisor never polls: it blocks until the kernel has a report, so one
+	// exec costs the kernel's work instead of a fixed tick per ptrace stop.
+	// The buffer absorbs a burst of reports that arrive while the supervisor
+	// is mid-interception, so the producer does not wait for a rendezvous.
+	reports chan traceStop
+	// done carries the one terminal wait4 error (ECHILD when no child
+	// remains). waitDone closes after that send, so a reader that drains the
+	// buffered reports and then observes the closed channel has consumed every
+	// report that preceded the terminal error.
+	done     chan error
+	waitDone chan struct{}
+	waitErr  error
+	// pending holds buffered reports that were captured before a terminal wait
+	// error, so the error cannot overtake an exit status the session needs.
+	pending   []traceStop
+	timer     *time.Timer
+	deadlineC <-chan time.Time
+	deadline  time.Time
 
 	// reverseGroups are the guarded bootstraps the supervisor started for
 	// stub-driven commands. They are not the entry: their exit is reported
@@ -112,6 +138,10 @@ type tracer struct {
 	reverseJobs   chan reverseJob
 	reverseSpec   *launchSpec
 	acceptReverse bool
+	// pendingReverse is a reverse request receive() took off the channel to
+	// wake the main loop. The main loop must be the one that services it, so
+	// the wake hands the request over instead of dropping it.
+	pendingReverse *reverseJob
 	// session is the token every command routed to the daemon carries, so the
 	// daemon can announce it to this session's filesystem view.
 	session string
@@ -266,9 +296,13 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 		reverse := newReverseListener(listener, spec.ReverseToken, jobs)
 		defer reverse.Close()
 	}
-	t := &tracer{policy: policy, server: server, tasks: map[int]*traceTask{}, permits: map[int]scriptPermit{}, decisions: map[int]execDecision{}, signals: make(chan os.Signal, 32), tick: time.NewTicker(time.Millisecond), reverseGroups: map[int]bool{}, reverseStatus: map[int]chan int{}, reverseJobs: jobs, session: spec.Session}
+	t := &tracer{policy: policy, server: server, tasks: map[int]*traceTask{}, permits: map[int]scriptPermit{}, decisions: map[int]execDecision{}, signals: make(chan os.Signal, 32), reports: make(chan traceStop, 32), done: make(chan error, 1), waitDone: make(chan struct{}), reverseGroups: map[int]bool{}, reverseStatus: map[int]chan int{}, reverseJobs: jobs, session: spec.Session}
 	t.reverseSpec = spec
-	defer t.tick.Stop()
+	defer func() {
+		if t.timer != nil {
+			t.timer.Stop()
+		}
+	}()
 	signal.Notify(t.signals, forwardedSignals...)
 	defer signal.Stop(t.signals)
 	data, err := json.Marshal(GuardSpec{Target: spec.Target, Argv: spec.Argv, Env: spec.Env, ExecPaths: spec.ExecPaths})
@@ -295,6 +329,9 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 		return 127, fmt.Errorf("start native execution guard: %w", err)
 	}
 	t.entry = cmd.Process.Pid
+	// The waiter may only start once a child exists: wait4 answers ECHILD when
+	// the supervisor has none, and that is the session's terminal condition.
+	go t.waitLoop()
 	defer cmd.Process.Release()
 	gateR.Close()
 	// Go helpers may already have runtime threads. They execute only trusted
@@ -331,8 +368,17 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 		// Reverse requests are only serviced between wait reports: the
 		// bootstrap freezes every descendant, so it must never overlap an
 		// in-flight exec interception. A refusal is a result, not a panic.
-		select {
-		case job := <-t.reverseJobs:
+		var job *reverseJob
+		if t.pendingReverse != nil {
+			job, t.pendingReverse = t.pendingReverse, nil
+		} else {
+			select {
+			case queued := <-t.reverseJobs:
+				job = &queued
+			default:
+			}
+		}
+		if job != nil {
 			accepting := t.acceptReverse
 			t.acceptReverse = false
 			if err := t.spawnReverse(spec, job.request, job.reply); err != nil {
@@ -343,7 +389,6 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 				}
 			}
 			t.acceptReverse = accepting
-		default:
 		}
 		var s traceStop
 		recorded := false
@@ -452,8 +497,8 @@ func (t *tracer) handleSignal(sig os.Signal) {
 	// kill(-1) is namespace-scoped and excludes PID 1. A descendant that
 	// called setsid/setpgid is still signalled and killed with the session.
 	_ = unix.Kill(-1, s)
-	if terminatingSignal(sig) && t.deadline.IsZero() {
-		t.deadline = time.Now().Add(sessionGrace)
+	if terminatingSignal(sig) {
+		t.armDeadline()
 	}
 }
 
@@ -463,39 +508,105 @@ func (t *tracer) serviceSignals() {
 		case sig := <-t.signals:
 			t.handleSignal(sig)
 		default:
-			goto drained
+			return
 		}
-	}
-drained:
-	if !t.deadline.IsZero() && !t.killed && !time.Now().Before(t.deadline) {
-		t.killed = true
-		_ = unix.Kill(-1, unix.SIGKILL)
 	}
 }
 
-func (t *tracer) receive() (traceStop, error) {
+// waitLoop is the session's only wait4 caller. It blocks in the kernel
+// instead of polling on a timer, so a ptrace stop costs one wakeup and not a
+// fixed tick: a polled design spent about a millisecond per stop, and one
+// exec produces a dozen stops.
+//
+// The terminal error is sent after every earlier report, and waitDone closes
+// after that send, so a reader that drains reports and then sees the closed
+// channel knows the sequence is complete. Teardown relies on exactly that
+// order instead of racing a producer that is still blocked in wait4.
+func (t *tracer) waitLoop() {
+	defer close(t.waitDone)
 	for {
-		t.serviceSignals()
 		var ws unix.WaitStatus
-		pid, err := unix.Wait4(-1, &ws, unix.WALL|unix.WNOHANG, nil)
+		pid, err := unix.Wait4(-1, &ws, unix.WALL, nil)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil {
-			return traceStop{}, err
+			select {
+			case t.done <- err:
+			default:
+			}
+			return
 		}
-		if pid != 0 {
-			return traceStop{pid, ws}, nil
+		t.reports <- traceStop{pid, ws}
+	}
+}
+
+// receive returns the next wait report, or the terminal wait error once the
+// session has no children left. It blocks in the kernel rather than polling,
+// and it keeps servicing forwarded signals, the session deadline, and reverse
+// requests while it waits.
+func (t *tracer) receive() (traceStop, error) {
+	var reverseCh chan reverseJob
+	if t.acceptReverse {
+		reverseCh = t.reverseJobs
+	}
+	for {
+		if len(t.pending) != 0 {
+			s := t.pending[0]
+			t.pending = t.pending[1:]
+			return s, nil
+		}
+		t.serviceSignals()
+		if t.waitErr != nil {
+			return traceStop{}, t.waitErr
 		}
 		select {
+		case s := <-t.reports:
+			return s, nil
+		case err := <-t.done:
+			t.holdBufferedReports(err)
 		case sig := <-t.signals:
 			t.handleSignal(sig)
-		case <-t.tick.C:
-			if t.acceptReverse && len(t.reverseJobs) > 0 {
-				return traceStop{pid: -1}, nil
-			}
+		case <-t.deadlineC:
+			// A fired grace timer means the session's wind-down ran out of
+			// patience. The timer is one-shot, so this kill happens once.
+			_ = unix.Kill(-1, unix.SIGKILL)
+		case job := <-reverseCh:
+			// Hand the request to the main loop instead of servicing it here:
+			// the bootstrap freezes every descendant, which must not overlap
+			// an in-flight interception.
+			t.pendingReverse = &job
+			return traceStop{pid: -1}, nil
 		}
 	}
+}
+
+// holdBufferedReports records the terminal wait error after moving the reports
+// the producer buffered before it into the pending queue. A select that took
+// the error first would otherwise drop an exit report, and the entry program's
+// own exit is recorded only by its report: the session would lose its status.
+func (t *tracer) holdBufferedReports(err error) {
+	for {
+		select {
+		case s := <-t.reports:
+			t.pending = append(t.pending, s)
+		default:
+			t.waitErr = err
+			return
+		}
+	}
+}
+
+// armDeadline starts the single grace timer the session gets after a
+// terminating signal or the entry program's exit. Only the first call wins,
+// matching the one-shot wind-down the session always had.
+func (t *tracer) armDeadline() {
+	if !t.deadline.IsZero() {
+		return
+	}
+	t.deadline = time.Now().Add(sessionGrace)
+	t.timer = time.NewTimer(sessionGrace)
+	t.deadlineC = t.timer.C
 }
 
 // note records one wait report and reports whether it may still be dispatched.
@@ -539,9 +650,7 @@ func (t *tracer) note(s traceStop) (bool, error) {
 			if os.Getpid() == 1 {
 				_ = unix.Kill(-1, unix.SIGTERM)
 			}
-			if t.deadline.IsZero() {
-				t.deadline = time.Now().Add(sessionGrace)
-			}
+			t.armDeadline()
 		}
 		return true, nil
 	}
@@ -556,7 +665,7 @@ func (t *tracer) note(s traceStop) (bool, error) {
 	task.stopped = true
 	if task.group == 0 {
 		group, err := threadGroupID(s.pid)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err != nil && !traceeVanished(err) {
 			return false, err
 		}
 		task.group = group
@@ -1115,7 +1224,7 @@ func (t *tracer) intercept(pid int, info traceSyscallInfo) error {
 		return t.returnExecError(pid, original, errno.(unix.Errno), false, nil)
 	}
 	memory.relocate(uint64(result), in.argv, in.env)
-	if n, err := unix.PtracePokeData(pid, uintptr(memory.base), memory.bytes); err != nil || n != len(memory.bytes) {
+	if err := traceWrite(pid, memory.base, memory.bytes); err != nil {
 		return fmt.Errorf("copy immutable exec arguments: %v", err)
 	}
 	fd, owned := in.dirfd, false
@@ -1163,6 +1272,12 @@ func (t *tracer) intercept(pid int, info traceSyscallInfo) error {
 	local := t.policy.local[id]
 	group, err := threadGroupID(pid)
 	if err != nil {
+		// A fatal signal can destroy the tracee between its seccomp stop and
+		// this read, and the waiter may already have reaped it. That ends the
+		// interception, not the session.
+		if traceeVanished(err) {
+			return errTraceeExit
+		}
 		return err
 	}
 	permit, permitted := t.permits[group]
@@ -1312,10 +1427,22 @@ func (t *tracer) completeExec(pid, group int) error {
 		return fmt.Errorf("exec committed for thread group %d without a recorded controller decision", group)
 	}
 	if err := t.policy.imageMatches(pid, decision.expected); err != nil {
+		// The image was committed and validated by the kernel; a tracee that
+		// died before this read has nothing left to approve or reject, and
+		// its exit report carries the status. Refusing here would turn a
+		// normal signal death into a supervisor failure.
+		if traceeVanished(err) {
+			delete(t.decisions, group)
+			return errTraceeExit
+		}
 		return err
 	}
 	argv, env, err := committedVectors(pid)
 	if err != nil {
+		if traceeVanished(err) {
+			delete(t.decisions, group)
+			return errTraceeExit
+		}
 		return err
 	}
 	if decision.script != nil {
@@ -1351,20 +1478,35 @@ func (t *tracer) completeExec(pid, group int) error {
 
 func (t *tracer) killAndReap() {
 	_ = unix.Kill(-1, unix.SIGKILL)
+	// The waiter owns wait4. Draining what it already captured before it
+	// reports ECHILD keeps a killed descendant from being left unreaped. The
+	// drain is bounded: once waitDone closes, only the reports the producer
+	// already buffered remain, and they are consumed without blocking.
+	reap := func(s traceStop) {
+		if s.status.Stopped() {
+			_ = unix.PtraceCont(s.pid, int(unix.SIGKILL))
+		}
+		if s.status.Exited() || s.status.Signaled() {
+			t.server.Forget(s.pid)
+		}
+	}
+	for _, s := range t.pending {
+		reap(s)
+	}
+	t.pending = nil
 	for {
-		var ws unix.WaitStatus
-		pid, err := unix.Wait4(-1, &ws, unix.WALL, nil)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil {
-			return
-		}
-		if ws.Stopped() {
-			_ = unix.PtraceCont(pid, int(unix.SIGKILL))
-		}
-		if ws.Exited() || ws.Signaled() {
-			t.server.Forget(pid)
+		select {
+		case s := <-t.reports:
+			reap(s)
+		case <-t.waitDone:
+			for {
+				select {
+				case s := <-t.reports:
+					reap(s)
+				default:
+					return
+				}
+			}
 		}
 	}
 }
