@@ -4,11 +4,13 @@ package sandbox
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -261,5 +263,69 @@ func TestInvalidatedReportDuringDispatch__KeepsEntryStatus(t *testing.T) {
 	}
 	if task := tr.tasks[live]; task == nil || task.stopped || task.vfork {
 		t.Fatalf("live report was not dispatched: %+v", task)
+	}
+}
+
+// A terminal wait error is captured after every earlier report. A receiver
+// that let the error win the race would drop an exit report, and the entry
+// program's status is recorded only from its report: the session would end
+// with a status the caller never observed.
+func TestBufferedReportBeforeTerminalWaitError__KeepsReportThenError(t *testing.T) {
+	// Both channels are ready when receive starts, so a sender that let the
+	// select choose the error would drop the exit roughly half the time.
+	// Repeating the race makes the outcome deterministic: every round must
+	// still deliver the report first.
+	for round := 0; round < 64; round++ {
+		tr := reportTracer(4242)
+		tr.reports = make(chan traceStop, 4)
+		tr.done = make(chan error, 1)
+		tr.waitDone = make(chan struct{})
+		tr.reports <- traceStop{pid: 4242, status: exitReport(7)}
+		tr.done <- unix.ECHILD
+
+		s, err := tr.receive()
+		if err != nil || s.pid != 4242 || !s.status.Exited() || s.status.ExitStatus() != 7 {
+			t.Fatalf("round %d first report = %+v, %v; want the buffered exit with status 7", round, s, err)
+		}
+		if _, err := tr.receive(); !errors.Is(err, unix.ECHILD) {
+			t.Fatalf("round %d after buffered reports: %v, want ECHILD", round, err)
+		}
+	}
+}
+
+// The grace timer is one-shot: a second terminating signal arrives while the
+// session is already winding down and must not extend the deadline, or a
+// descendant could keep the session alive by signalling it repeatedly.
+func TestSecondTerminatingSignalDuringGrace__KeepsFirstDeadline(t *testing.T) {
+	tr := reportTracer(4242)
+	tr.armDeadline()
+	first, firstC := tr.deadline, tr.deadlineC
+	if first.IsZero() || firstC == nil {
+		t.Fatal("terminating signal did not arm the grace timer")
+	}
+	time.Sleep(5 * time.Millisecond)
+	tr.armDeadline()
+	if !tr.deadline.Equal(first) || tr.deadlineC != firstC {
+		t.Fatalf("a later terminating signal moved the deadline from %v to %v", first, tr.deadline)
+	}
+}
+
+// A tracee that a fatal signal destroyed can be reaped before the supervisor
+// reads its /proc entry. Procfs then answers ESRCH or ENOENT, and both mean
+// the same thing: the interception lost its subject. Treating either as a
+// supervisor fault would turn a normal signal death into a failed session.
+func TestTraceeVanished__CoversReapedProcEntries(t *testing.T) {
+	reaped := fmt.Errorf("read /proc/4242/status: %w", unix.ESRCH)
+	if !traceeVanished(reaped) {
+		t.Fatal("procfs ESRCH for a reaped tracee not recognized as a vanished task")
+	}
+	if !traceeVanished(&os.PathError{Op: "open", Path: "/proc/4242/status", Err: unix.ENOENT}) {
+		t.Fatal("missing proc entry not recognized as a vanished task")
+	}
+	if !traceeVanished(fmt.Errorf("read committed executable identity: %w", unix.ESRCH)) {
+		t.Fatal("wrapped identity read failure not recognized as a vanished task")
+	}
+	if traceeVanished(unix.EACCES) || traceeVanished(nil) {
+		t.Fatal("a readable but denied proc entry treated as a vanished task")
 	}
 }
