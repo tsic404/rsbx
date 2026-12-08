@@ -32,8 +32,18 @@ func (s *Server) serveFS(c net.Conn, first proto.Frame) {
 		defer wmu.Unlock()
 		return proto.WriteFrame(c, typ, p) == nil
 	}
+	// A read reply's bytes are written from the buffer that filled them, under
+	// the same lock that orders every other reply on this connection.
+	writeResp := func(resp *proto.FxResp) bool {
+		wmu.Lock()
+		defer wmu.Unlock()
+		return proto.WriteFxResp(c, resp) == nil
+	}
 	write := func(resp *proto.FxResp) bool {
-		return writeFrame(proto.TFxResp, resp.Encode())
+		if resp.Release != nil {
+			defer resp.Release()
+		}
+		return writeResp(resp)
 	}
 	dispatch := func(req *proto.FxReq) {
 		wg.Add(1)

@@ -450,6 +450,7 @@ func mountOptions() *fs.Options {
 			Debug:             os.Getenv("RSBX_FUSE_DEBUG") != "",
 			FsName:            "rsbx",
 			DisableSplice:     true,
+			MaxWrite:          proto.MaxIO,
 			EnableLocks:       true,
 			ExtraCapabilities: fuse.CAP_DIRECT_IO_ALLOW_MMAP,
 		},
