@@ -75,8 +75,27 @@ mkdir -p "$R/sub/deep" || bad mkdir "mkdir"
 ( touch -d '2020-01-01 00:00:00' "$R/a.txt" ) 2>/dev/null && [ "$(stat -c %Y "$R/a.txt" 2>/dev/null)" = 1577836800 ] && ok utimes || bad utimes "mtime=$(stat -c %Y "$R/a.txt" 2>/dev/null)"
 
 # rm -rf dir then rmdir
+#
+# The directory is created, and removed, by a command that runs on the daemon:
+# the view cannot attribute either change to this session, so the name may
+# still resolve until the removal is announced, and C-19 bounds that lag at
+# one second. Asserting the very next lookup made this check a race against
+# that announcement. What the check exists to catch is a removal that never
+# happens (rmdir unimplemented left the tree behind), so it waits out the
+# window instead of judging the first answer.
 mkdir -p "$R/rmme/x" 2>/dev/null; printf 'q' > "$R/rmme/x/f" 2>/dev/null
-( rm -rf "$R/rmme" ) 2>/dev/null && [ ! -e "$R/rmme" ] && ok rmdir_tree || bad rmdir_tree "still exists"
+if ( rm -rf "$R/rmme" ) 2>/dev/null; then
+  isGone=no
+  for i in $(seq 1 20); do
+    if [ ! -e "$R/rmme" ]; then isGone=yes; break; fi
+    sleep 0.1
+  done
+  # The one-second window plus a margin. A removal that never lands is still
+  # a failure: the name has to be gone by the end of this loop.
+  [ "$isGone" = yes ] && ok rmdir_tree || bad rmdir_tree "still exists after 2s"
+else
+  bad rmdir_tree "rm -rf failed"
+fi
 
 # rename dir
 ( mkdir -p "$R/d1" && printf 'z' > "$R/d1/f" && mv "$R/d1" "$R/d2" ) 2>/dev/null && [ "$(cat "$R/d2/f" 2>/dev/null)" = z ] && ok rename_dir || bad rename_dir "content"

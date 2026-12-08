@@ -422,15 +422,41 @@ func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		return nil, errno
 	}
 	h := f.(*handle)
-	defer h.Release(ctx)
 	if errno := h.loadEntries(); errno != 0 {
+		h.Release(ctx)
 		return nil, errno
 	}
-	entries := make([]fuse.DirEntry, len(h.ents))
-	for i, entry := range h.ents {
-		entries[i] = fuse.DirEntry{Name: entry.Name, Mode: kind(entry.Mode)}
+	// The handle holds the listing already, so the stream converts one entry
+	// per Next instead of materialising a second, differently typed copy of
+	// every name before the caller has read the first one.
+	return &dirStream{h: h}, 0
+}
+
+// dirStream walks a listing the handle loaded. Close releases the descriptor
+// the handle opened, so a consumer that stops early still closes it.
+type dirStream struct {
+	h      *handle
+	offset int
+	closed bool
+}
+
+func (s *dirStream) HasNext() bool { return s.offset < len(s.h.ents) }
+
+func (s *dirStream) Next() (fuse.DirEntry, syscall.Errno) {
+	if s.offset >= len(s.h.ents) {
+		return fuse.DirEntry{}, 0
 	}
-	return fs.NewListDirStream(entries), 0
+	entry := s.h.ents[s.offset]
+	s.offset++
+	return fuse.DirEntry{Name: entry.Name, Mode: kind(entry.Mode)}, 0
+}
+
+func (s *dirStream) Close() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	s.h.Release(context.Background())
 }
 
 func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
@@ -527,6 +553,10 @@ type handle struct {
 	// diroff walks a remote listing one entry per Readdirent call.
 	diroff int
 	ents   []proto.DirEntry
+	// dirent is the one entry Readdirent hands out. go-fuse copies the value it
+	// points at before asking for the next one, so a single scratch slot
+	// replaces one heap allocation per listed name.
+	dirent fuse.DirEntry
 	path   string
 	lay    *Layout
 	state  *mountState
@@ -621,6 +651,7 @@ func (h *handle) loadEntries() syscall.Errno {
 			}
 			entries[i] = proto.DirEntry{Name: entry.Name(), Mode: mode}
 		}
+		sortEntries(entries)
 	} else if h.rhandle != 0 {
 		id := dirID{dev: h.base.Dev, ino: h.base.Ino}
 		held, ok := []proto.DirEntry(nil), false
@@ -633,7 +664,9 @@ func (h *handle) loadEntries() syscall.Errno {
 			held, ok = h.state.retainedListing(id)
 		}
 		if ok {
-			entries = append([]proto.DirEntry(nil), held...)
+			// The view owns the retained slice. It is read here and never
+			// written: a merge below builds its own slice first.
+			entries = held
 		} else {
 			sent := h.state.beginRequest()
 			resp, err := h.lay.Remote.Do(&proto.FxReq{Op: proto.FxList, Handle: h.rhandle, Path: h.path})
@@ -649,41 +682,47 @@ func (h *handle) loadEntries() syscall.Errno {
 			if resp.Kind != proto.KDir {
 				return syscall.EIO
 			}
-			entries = append([]proto.DirEntry(nil), resp.Ents...)
+			// The decoded reply belongs to this handle; the retained listing
+			// shares the slice instead of copying it a second time. Sorting it
+			// once here also keeps every later read of the stored listing in
+			// one order, which the shared slice must not be re-sorted into.
+			entries = resp.Ents
+			sortEntries(entries)
 			// The daemon names the directory the listing was read from. When it
 			// cannot confirm that name, no child is filed under a path: the
 			// inode may have been replaced or renamed since the handle opened.
 			h.state.retainListing(id, resp.DirPath, entries, resp.Volatile, sent)
 		}
 	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		names = append(names, entry.Name)
-	}
-	view := h.state.overlayView(h.path, names)
-	if len(view.shadow) != 0 || len(view.entries) != 0 {
-		kept := entries[:0]
+	// Only a view that declares a child here, or that has a glob which can
+	// claim one, overrides the daemon's answer. Otherwise the stored listing is
+	// served as it stands.
+	if view := h.state.overlayView(h.path, entries); len(view.shadow) != 0 || len(view.entries) != 0 {
+		// A merge never writes into entries: it may be the retained listing,
+		// and filtering it in place would corrupt what the view serves next.
+		merged := make([]proto.DirEntry, 0, len(entries)+len(view.entries))
 		for _, entry := range entries {
 			if view.shadow[entry.Name] {
 				continue
 			}
-			kept = append(kept, entry)
+			merged = append(merged, entry)
 		}
-		entries = kept
-		positions := make(map[string]int, len(entries)+len(view.entries))
-		for i, entry := range entries {
-			positions[entry.Name] = i
-		}
-		for _, entry := range view.entries {
-			if i, exists := positions[entry.Name]; exists {
-				entries[i] = entry
-			} else {
-				positions[entry.Name] = len(entries)
-				entries = append(entries, entry)
+		if len(view.entries) != 0 {
+			positions := make(map[string]int, len(merged)+len(view.entries))
+			for i, entry := range merged {
+				positions[entry.Name] = i
 			}
+			for _, entry := range view.entries {
+				if i, exists := positions[entry.Name]; exists {
+					merged[i] = entry
+					continue
+				}
+				merged = append(merged, entry)
+			}
+			sortEntries(merged)
 		}
+		entries = merged
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	h.ents, h.listed = entries, true
 	return 0
 }
@@ -697,7 +736,15 @@ func (h *handle) Readdirent(ctx context.Context) (*fuse.DirEntry, syscall.Errno)
 	}
 	entry := h.ents[h.diroff]
 	h.diroff++
-	return &fuse.DirEntry{Name: entry.Name, Mode: kind(entry.Mode)}, 0
+	h.dirent = fuse.DirEntry{Name: entry.Name, Mode: kind(entry.Mode)}
+	return &h.dirent, 0
+}
+
+// sortEntries puts a listing in name order. The daemon lists in directory
+// order, and a merge adds names that are not in it, so every listing this view
+// serves or stores is ordered once, where it is produced.
+func sortEntries(entries []proto.DirEntry) {
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 }
 
 func (h *handle) Seekdir(ctx context.Context, off uint64) syscall.Errno {
