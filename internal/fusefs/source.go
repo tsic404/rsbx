@@ -685,12 +685,19 @@ type overlayView struct {
 	shadow  map[string]bool
 }
 
-func (s *mountState) overlayView(p string, candidates []string) overlayView {
+func (s *mountState) overlayView(p string, candidates []proto.DirEntry) overlayView {
 	s.mu.Lock()
 	declared := append([]proto.DirEntry(nil), s.children[p]...)
+	hasGlob := len(s.dynamic) != 0
 	s.mu.Unlock()
+	if len(declared) == 0 && !hasGlob {
+		// Nothing this view declares below p and no glob can claim a name
+		// there, so the daemon's listing is the whole answer and the caller can
+		// serve it without building a shadow set over every name.
+		return overlayView{}
+	}
 	view := overlayView{
-		entries: make([]proto.DirEntry, 0, len(declared)+len(candidates)),
+		entries: make([]proto.DirEntry, 0, len(declared)),
 		shadow:  make(map[string]bool, len(declared)+len(candidates)),
 	}
 	seen := make(map[string]bool, len(declared)+len(candidates))
@@ -746,7 +753,8 @@ func (s *mountState) overlayView(p string, candidates []string) overlayView {
 		view.entries = append(view.entries, entry)
 	}
 
-	for _, name := range candidates {
+	for _, candidate := range candidates {
+		name := candidate.Name
 		if seen[name] || name == "" || name == "." || name == ".." {
 			continue
 		}
@@ -893,6 +901,8 @@ func (s *mountState) forgetTree(p string) {
 
 // retainedListing answers a directory enumeration for the inode the handle
 // opened. A listing is a single result: reusing it does not restart its window.
+// The returned entries are the stored slice, shared with every reader of this
+// listing; callers must not write to them.
 func (s *mountState) retainedListing(id dirID) ([]proto.DirEntry, bool) {
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
@@ -922,18 +932,17 @@ func (s *mountState) retainedListing(id dirID) ([]proto.DirEntry, bool) {
 // change any of the children next.
 func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, volatile bool, sent freshness) {
 	until := time.Now().Add(EntryRetention)
-	kept := append([]proto.DirEntry(nil), ents...)
+	// The caller hands over the slice it decoded, and the view stores that
+	// slice rather than a second copy: nothing writes to a listing after it is
+	// received, and an overlay merge builds its own slice instead.
+	kept := ents
 	type candidate struct {
 		name string
 		attr proto.Attr
 	}
 	var candidates []candidate
 	if at != "" {
-		names := make([]string, 0, len(kept))
-		for _, entry := range kept {
-			names = append(names, entry.Name)
-		}
-		view := s.overlayView(at, names)
+		view := s.overlayView(at, kept)
 		covered := make(map[string]bool, len(view.entries)+len(view.shadow))
 		for _, entry := range view.entries {
 			covered[entry.Name] = true
