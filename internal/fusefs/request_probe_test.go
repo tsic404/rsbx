@@ -61,6 +61,9 @@ func (remote *countingBackend) Do(req *proto.FxReq) (*proto.FxResp, error) {
 }
 
 func TestRemoteTreeWalkAtZeroAndOneSecondTTL__ReadsEveryFileAsSmall(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration: a real FUSE mount is not a unit test")
+	}
 	for _, ttl := range []time.Duration{0, time.Second} {
 		t.Run(ttl.String(), func(t *testing.T) {
 			tree := t.TempDir()

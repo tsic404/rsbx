@@ -133,6 +133,9 @@ func TestGatewayDevNullStdio__ClearsTerminalGeometryKeepsCapture(t *testing.T) {
 }
 
 func TestGatewayPTYStdio__AppliesRealSizeAndRejectsRedirectedStdout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration: a real pseudo-terminal is not a unit test")
+	}
 	master, slave, err := pty.Open()
 	if err != nil {
 		t.Fatal(err)

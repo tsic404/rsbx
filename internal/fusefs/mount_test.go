@@ -90,6 +90,9 @@ func mountedWith(t *testing.T, mountOptions fuse.MountOptions) (mnt, tree string
 // the round trip the design forbids.
 func mountedWithRemote(t *testing.T, mountOptions fuse.MountOptions) (mnt, tree string, remote *emptyRemote) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("integration: a real FUSE mount is not a unit test")
+	}
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no /dev/fuse")
 	}

@@ -349,6 +349,9 @@ func cacheMount(t *testing.T) (mnt, root string, remote *cacheRemote) {
 // daemon-derived answers are retained by the view.
 func cacheMountWith(t *testing.T, local func(root string) LocalPaths) (mnt, root string, remote *cacheRemote) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("integration: a real FUSE mount is not a unit test")
+	}
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no /dev/fuse")
 	}
