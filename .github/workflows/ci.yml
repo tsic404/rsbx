@@ -60,6 +60,25 @@ jobs:
       - name: go test
         run: go test -race ./...
 
+      # The coverage floor is a gate, not a report: a run that drops below it
+      # fails even when every test passed. The command is the one a developer
+      # runs locally, so both numbers describe the same population.
+      # -coverpkg=./... counts every production package, including packages
+      # whose tests did not run in the same binary.
+      - name: coverage
+        run: |
+          go test -count=1 -covermode=atomic -coverpkg=./... \
+            -coverprofile=cover.out ./...
+          go tool cover -func=cover.out > cover.txt
+          tail -1 cover.txt
+          # Lowest percentages first: the list a failing run has to act on.
+          grep -v '^total:' cover.txt | awk '{print $3, $0}' | sort -n | head -20
+          total=$(awk '/^total:/ {sub(/%/, "", $3); print $3}' cover.txt)
+          if awk -v total="$total" 'BEGIN { exit !(total < 80.0) }'; then
+            echo "::error::statement coverage ${total}% is below the 80.0% floor"
+            exit 1
+          fi
+
   binaries:
     name: static binaries
     runs-on: ubuntu-24.04
