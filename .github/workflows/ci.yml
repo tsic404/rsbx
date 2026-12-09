@@ -60,6 +60,48 @@ jobs:
       - name: go test
         run: go test -race ./...
 
+      # The coverage floor is a gate, not a report: a run that drops below it
+      # fails even when every test passed. -short is the unit boundary: tests
+      # that need a real FUSE mount, a pseudo-terminal or a private namespace
+      # declare it there and stay out of this number. They still run in
+      # `go test -race ./...` above and in the docker job's carriers.
+      #
+      # -coverpkg=./... counts every production package, including packages
+      # whose tests did not run in the same binary.
+      - name: coverage-gate self-check
+        run: |
+          # 7015/8769 = 79.9977%, which `go tool cover -func` displays as
+          # "80.0%". The gate must reject it, not trust the rounded text.
+          {
+            echo "mode: atomic"
+            echo "gate_fixture.go:1.1,2.2 7015 1"
+            echo "gate_fixture.go:3.3,4.4 1754 0"
+          } > "$RUNNER_TEMP/below.out"
+          if awk -f scripts/coverage-gate.awk "$RUNNER_TEMP/below.out" > "$RUNNER_TEMP/below.log"; then
+            echo "::error::the gate accepted 7015/8769 (79.9977%, displayed as 80.0%)"
+            cat "$RUNNER_TEMP/below.log"
+            exit 1
+          fi
+          grep -q "below the 80.0% floor" "$RUNNER_TEMP/below.log"
+          # Exactly 80.0% is not below the floor.
+          {
+            echo "mode: atomic"
+            echo "gate_fixture.go:1.1,2.2 4 1"
+            echo "gate_fixture.go:3.3,4.4 1 0"
+          } > "$RUNNER_TEMP/exact.out"
+          awk -f scripts/coverage-gate.awk "$RUNNER_TEMP/exact.out"
+
+      - name: coverage
+        run: |
+          go test -short -count=1 -covermode=atomic -coverpkg=./... \
+            -coverprofile=cover.out ./...
+          go tool cover -func=cover.out > cover.txt
+          tail -1 cover.txt
+          # Lowest percentages first: the list a failing run has to act on.
+          # awk reads every line, so sort never gets SIGPIPE from a short reader.
+          grep -v '^total:' cover.txt | awk '{print $3, $0}' | sort -n | awk 'NR <= 20'
+          awk -f scripts/coverage-gate.awk cover.out
+
   binaries:
     name: static binaries
     runs-on: ubuntu-24.04

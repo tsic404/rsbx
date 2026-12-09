@@ -289,6 +289,9 @@ func TestExecWithMissingCwd__ReturnsErrorFrameAnd127(t *testing.T) {
 // A TTY child that exits naturally reports its real status instead of hanging
 // on the open pty.
 func TestTTYChildNaturalExit__ReportsRealStatus(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration: a real pseudo-terminal is not a unit test")
+	}
 	frames, err := runClient(t, &proto.ExecReq{
 		Target: "/bin/sh",
 		Argv:   []string{"/bin/sh", "-c", "exit 5"},

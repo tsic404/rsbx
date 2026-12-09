@@ -63,6 +63,9 @@ func (f fsRemote) WriteFile(p string, data []byte) error {
 // file under that root.
 func remoteMount(t *testing.T) (mnt, root string, lay *Layout) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("integration: a real FUSE mount is not a unit test")
+	}
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no /dev/fuse")
 	}

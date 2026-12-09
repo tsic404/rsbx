@@ -7,3 +7,7 @@
 
 # runtime state the sandbox creates
 /.rsbx/
+
+# coverage runs
+/cover.out
+/cover.txt
