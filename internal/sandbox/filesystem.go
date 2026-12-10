@@ -53,7 +53,7 @@ type filesystemSpec struct {
 	// existed at session start; these patterns cover what appears later.
 	DynamicLocal []dynamicLocalSpec `json:"dynamic_local,omitempty"`
 	// DisableDynamicRefresh is a test-only negative control: when set, dynamic
-	// globs are not re-evaluated after mount. It proves a carrier depends on the
+	// globs are not re-evaluated after mount. It proves the view depends on the
 	// runtime refresh path.
 	DisableDynamicRefresh bool `json:"disable_dynamic_refresh,omitempty"`
 }

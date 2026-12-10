@@ -240,8 +240,8 @@ The image also carries the musl runtime — `/lib/ld-musl-x86_64.so.1`, its
 `libc.musl-x86_64.so.1` soname, and musl's `libstdc++.so.6` and
 `libgcc_s.so.1` — beside Debian's glibc pair. Coding agents are published
 musl-linked, and the client resolves a local program's loader and libraries
-before it starts: a carrier without this runtime downloads the artifact and
-then refuses it at the loader.
+before it starts: a client image without this runtime downloads the
+artifact and then refuses it at the loader.
 
 The released image never rebuilds `ldconfig`'s cache after copying them; a
 derived image that does would fold this group into the glibc cache too, and a
@@ -298,12 +298,12 @@ private session resource ownership, transport cancellation, PID1 descendant
 cleanup, execveat and argv[0]/target identity.
 
 The sandbox itself needs `/dev/fuse` and namespaces, so the live gates run in
-the `docker` CI job and in the acceptance rig:
+the `docker` CI job and in the integration rig:
 
-* `tests/acceptance/README.md` maps every design test case to its carrier, its
-  code evidence and the layer that can judge it; `tests/acceptance/run-all.sh`
-  runs the carriers, each in a disposable daemon container plus a client
-  container that never mounts the project volume.
+* `tests/README.md` maps every design test case to its code evidence and the
+  layer that can judge it; `tests/integration/run.sh` runs the gates that need
+  two machines or a real kernel facility, each in a disposable daemon
+  container plus a client container that never mounts the project volume.
 * `testdata/mixed/README.md` covers placement and load with shell stand-ins
   (`lab.sh`, `stress.sh`) and, where the real CLIs are installed, the
   native-CLI gate (`real.sh`).
@@ -335,8 +335,9 @@ An interactive session is a real terminal session, not a pipe dressed up as
 one: the entry shell gets the controlling terminal, a foreground command and
 the session's process-group handoff both work, raw-mode Ctrl-C is delivered as
 a signal, and `rsbx` exits with the entry's own status. The caller's termios
-settings are restored on exit. `tests/acceptance/TC-13/run.sh` asserts these;
-`tests/acceptance/README.md` records how each carrier runs and is classified.
+settings are restored on exit. The interactive-terminal properties are
+verified by the deployment acceptance cases in the design repository; they
+need a real terminal, so they have no in-repo harness.
 
 ## Limits worth knowing
 
@@ -427,7 +428,7 @@ explicitly; rsbx never substitutes another directory.
 A matched local tree keeps its local ownership for the life of the mount even
 when one side deletes it: the daemon's same-named copy never becomes visible
 while the rule matches, a removed root is `ENOENT`, and `mkdir` recreates it
-with the requested mode. `tests/acceptance/TC-codex-home-local-delete-semantics`
+with the requested mode. `tests/integration/dynamic-local-delete/run.sh`
 runs the delete, recreate and `0300 mkdir` cases.
 
 ## Where to go next
@@ -439,8 +440,7 @@ runs the delete, recreate and `0300 mkdir` cases.
   design.
 * **Configuration reference.** `config.example.toml` documents each setting
   and its constraints in place.
-* **Verification.** `tests/acceptance/README.md` and `testdata/mixed/README.md`,
-  as above.
+* **Verification.** `tests/README.md` and `testdata/mixed/README.md`, as above.
 * **Support and feedback.** Use <https://github.com/tsic404/rsbx/issues>; the
   repository declares no separate support or security channel.
 * **License.** No `LICENSE` file is present in this repository; ask the

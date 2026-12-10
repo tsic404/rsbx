@@ -203,7 +203,7 @@ func (c *FS) OnLost(fn func()) {
 }
 
 // SetDebug records every outbound filesystem request before it is written.
-// It is a test-only carrier hook for asserting that a path produced no daemon
+// It is a test-only hook for asserting that a path produced no daemon
 // file RPC. Handle-only operations (close, fstat, sync, pread/pwrite) are
 // reported with the path their handle was opened for, because the request
 // itself carries only the handle.

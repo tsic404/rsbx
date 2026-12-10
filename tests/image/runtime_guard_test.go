@@ -1,10 +1,10 @@
-// Repo-side guard, not a design case: it pins the carrier image's client
-// runtime. The frozen Agent CLI artifacts are musl-linked — omp 19.4.0 names
+// Repo-side guard, not a design case: it pins the client image's runtime. The
+// frozen Agent CLI artifacts are musl-linked — omp 19.4.0 names
 // /lib/ld-musl-x86_64.so.1 as its program interpreter and links
-// libstdc++.so.6 plus libc.musl-x86_64.so.1 — and the carrier's base is
-// Debian, whose glibc answers none of that. A carrier that drops this runtime
-// still downloads the artifact and then fails at the dynamic loader, so the
-// Job never reaches registration.
+// libstdc++.so.6 plus libc.musl-x86_64.so.1 — and the image's base is Debian,
+// whose glibc answers none of that. An image that drops this runtime still
+// downloads the artifact and then fails at the dynamic loader, so the Job
+// never reaches registration.
 package image
 
 import (
@@ -14,13 +14,13 @@ import (
 	"testing"
 )
 
-// carrierRecipe is the released image's recipe, relative to this package.
-var carrierRecipe = filepath.Join("..", "..", "Dockerfile")
+// clientImageRecipe is the released image's recipe, relative to this package.
+var clientImageRecipe = filepath.Join("..", "..", "Dockerfile")
 
-// carrierRuntimeLibraries are the files a musl-linked artifact loads, in the
+// clientRuntimeLibraries are the files a musl-linked artifact loads, in the
 // place the musl loader searches. The loader itself is listed first because
 // the soname libstdc++ needs is a link to it.
-var carrierRuntimeLibraries = []string{
+var clientRuntimeLibraries = []string{
 	"/lib/ld-musl-x86_64.so.1",
 	"/usr/lib/libstdc++.so.6",
 	"/usr/lib/libgcc_s.so.1",
@@ -34,10 +34,10 @@ type buildStage struct {
 	shipping bool
 }
 
-func TestCarrierImage__ShipsTheMuslRuntimeItsAgentCLIsLink(t *testing.T) {
-	raw, err := os.ReadFile(carrierRecipe)
+func TestClientImage__ShipsTheMuslRuntimeItsAgentCLIsLink(t *testing.T) {
+	raw, err := os.ReadFile(clientImageRecipe)
 	if err != nil {
-		t.Fatalf("read the carrier recipe: %v", err)
+		t.Fatalf("read the image recipe: %v", err)
 	}
 
 	var stages []*buildStage
@@ -103,10 +103,10 @@ func TestCarrierImage__ShipsTheMuslRuntimeItsAgentCLIsLink(t *testing.T) {
 		if stage.shipping {
 			shipped = true
 		}
-		for _, library := range carrierRuntimeLibraries {
+		for _, library := range clientRuntimeLibraries {
 			source, ok := stage.copies[library]
 			if stage.shipping && (!ok || source != muslStage) {
-				t.Fatalf("the carrier does not ship %s from stage %q: a musl-linked agent CLI cannot start without it", library, muslStage)
+				t.Fatalf("the image does not ship %s from stage %q: a musl-linked agent CLI cannot start without it", library, muslStage)
 			}
 		}
 	}

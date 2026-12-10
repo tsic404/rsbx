@@ -64,7 +64,7 @@ jobs:
       # fails even when every test passed. -short is the unit boundary: tests
       # that need a real FUSE mount, a pseudo-terminal or a private namespace
       # declare it there and stay out of this number. They still run in
-      # `go test -race ./...` above and in the docker job's carriers.
+      # `go test -race ./...` above and in the docker job's integration gates.
       #
       # -coverpkg=./... counts every production package, including packages
       # whose tests did not run in the same binary.
@@ -544,41 +544,34 @@ jobs:
               echo "daemon socket never appeared"; exit 1
             '
           docker run --rm --privileged --user 0 --network ws-net \
-            -v "$PWD/tests/acceptance/TC-16:/probe:ro" -v ws-run:/run/rsbx \
+            -v "$PWD/testdata/workspace:/probe:ro" -v ws-run:/run/rsbx \
             --entrypoint /bin/bash rsbx:ci -c '
               mkdir -p /state/sb /state/cache /work/agent /work/task
               chmod -R 777 /state /work
               MNT=/state F=/usr/local/bin/rsbx SOCK=/run/rsbx/daemon.sock \
-                AGENT_HOME=/work/agent SEED=/work/task WS=/proj/tasks/tc16 \
-                UNSHARE_USER=false timeout 300 bash /probe/run.sh
-            ' 2>&1 | tee tc16-out.txt
-          if grep -q "^FAIL" tc16-out.txt; then
-            echo "task workspace checks failed:"; grep "^FAIL" tc16-out.txt; exit 1
+                AGENT_HOME=/work/agent SEED=/work/task WS=/proj/tasks/workspace \
+                UNSHARE_USER=false timeout 300 bash /probe/session.sh
+            ' 2>&1 | tee workspace-out.txt
+          if grep -q "^FAIL" workspace-out.txt; then
+            echo "task workspace checks failed:"; grep "^FAIL" workspace-out.txt; exit 1
           fi
-          test "$(grep -c '^OK' tc16-out.txt)" -eq 8
+          test "$(grep -c '^OK' workspace-out.txt)" -eq 8
 
-      # Every carrier under tests/acceptance runs here, on every change. The
-      # carriers build their own rigs, so this step only has to supply the
-      # images and the binaries they copy in. The three derived images are
-      # built from the release image, so all four describe this commit.
+      # The retained integration gates need two disposable machines, a real
+      # kernel facility or a real mount, so they cannot be unit tests. They
+      # run from their own entry and never count toward the coverage number.
       #
       # FAIL fails the job. A run that only skipped is not a pass either: in
       # this job every prerequisite is provisioned (/dev/fuse, --privileged,
-      # python3, git, the stand-in CLIs), so a SKIP means the rig stopped
+      # python3, git, the stand-in CLIs), so a SKIP means a gate stopped
       # judging something and the result must not read as green.
-      - name: acceptance carriers
+      - name: integration gates
         run: |
           set -euo pipefail
           docker build -q -t rsbx-daemon:full \
-            -f tests/acceptance/images/daemon.Dockerfile .
-          docker build -q -t rsbx-pty-client:ci \
-            -f tests/acceptance/images/pty-client.Dockerfile .
-          docker build -q -t rsbx-mixed-client:ci \
-            -f testdata/mixed/Dockerfile.client testdata/mixed
+            -f tests/integration/images/daemon.Dockerfile .
 
-          # The binaries the carriers copy into their containers are the ones
-          # this job just built into rsbx:ci, extracted so ACC_BIN names a real
-          # directory instead of falling back to the images' own copies.
+          # The gates copy the binaries this job built into their containers.
           mkdir -p dist
           cid=$(docker create rsbx:ci)
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
@@ -590,7 +583,7 @@ jobs:
 
           # The runtime-refresh negative control lives only in the test-hooks
           # stage, so the release image never ships a binary that can skip a
-          # path's ownership. One carrier copies this next to the real client.
+          # path's ownership.
           docker build -q --target testhooks -t rsbx-testhooks:ci .
           cid=$(docker create rsbx-testhooks:ci)
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
@@ -598,22 +591,25 @@ jobs:
           docker rm -f "$cid" >/dev/null
           trap - EXIT
 
+          # A gate that fails before printing FAIL, or exits 0 without a
+          # completion record, must not total as a pass. The self-test runs
+          # the same verdict code over both malformed cases.
+          bash tests/integration/run.sh --self-test
+
           rc=0
-          # A carrier that wedges fails the job instead of holding it open;
-          # the value is generous because one carrier seeds a 256 MiB file and
-          # drives a deliberate disconnect.
-          CARRIER_TIMEOUT=1200 \
+          # A gate that wedges fails the job instead of holding it open; the
+          # value is generous because one gate seeds a 256 MiB file and drives
+          # a deliberate disconnect.
+          GATE_TIMEOUT=1200 \
           ACC_BIN=dist \
           ACC_CLIENT_IMG=rsbx:ci \
           ACC_DAEMON_IMG=rsbx-daemon:full \
-          PTY_IMAGE=rsbx-pty-client:ci \
-          MIXED_CLIENT_IMAGE=rsbx-mixed-client:ci \
-            bash tests/acceptance/run-all.sh || rc=$?
+            bash tests/integration/run.sh || rc=$?
           case $rc in
-            0) echo "acceptance carriers: every check held" ;;
-            1) echo "::error::acceptance carriers: a design criterion failed"; exit 1 ;;
-            77) echo "::error::acceptance carriers: checks were skipped in a fully provisioned rig, so the run is not a pass"; exit 1 ;;
-            *) echo "::error::acceptance carriers: runner exited $rc without a verdict"; exit 1 ;;
+            0) echo "integration gates: every check held" ;;
+            1) echo "::error::integration gates: a design criterion failed"; exit 1 ;;
+            77) echo "::error::integration gates: checks were skipped in a fully provisioned rig, so the run is not a pass"; exit 1 ;;
+            *) echo "::error::integration gates: runner exited $rc without a verdict"; exit 1 ;;
           esac
 
       - name: log in to ghcr
