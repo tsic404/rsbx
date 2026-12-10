@@ -74,8 +74,8 @@ jobs:
           # Lowest percentages first: the list a failing run has to act on.
           grep -v '^total:' cover.txt | awk '{print $3, $0}' | sort -n | head -20
           total=$(awk '/^total:/ {sub(/%/, "", $3); print $3}' cover.txt)
-          if awk -v total="$total" 'BEGIN { exit !(total < 80.0) }'; then
-            echo "::error::statement coverage ${total}% is below the 80.0% floor"
+          if awk -v total="$total" 'BEGIN { exit !(total < 99.0) }'; then
+            echo "::error::statement coverage ${total}% is below the 99.0% floor (temporary proof of the failing path)"
             exit 1
           fi
 
