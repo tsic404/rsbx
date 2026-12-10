@@ -21,6 +21,9 @@ func isTerminal(f *os.File) bool {
 // slave still locked by TIOCSPTLCK, would fail at the first session instead of
 // here, where the cause is named.
 func TestOpenTerminalPair__ReturnsUsableMasterAndSlave(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration: a real pseudo-terminal is not a unit test")
+	}
 	master, slave, err := Open()
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +55,9 @@ func TestOpenTerminalPair__ReturnsUsableMasterAndSlave(t *testing.T) {
 // forwarding depends on this round trip: a terminal that answered zeroes would
 // silently leave the remote program with the wrong geometry.
 func TestSetWinsize__RoundTripsOnMasterAndSlave(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration: a real pseudo-terminal is not a unit test")
+	}
 	master, slave, err := Open()
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +82,9 @@ func TestSetWinsize__RoundTripsOnMasterAndSlave(t *testing.T) {
 // A zero dimension means "not known", so the call leaves the current size
 // alone rather than resizing the terminal to nothing.
 func TestSetWinsizeZeroDimensions__KeepsCurrentGeometry(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration: a real pseudo-terminal is not a unit test")
+	}
 	master, slave, err := Open()
 	if err != nil {
 		t.Fatal(err)
