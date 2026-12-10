@@ -92,7 +92,7 @@ func TestStubInstalledAsCLIPath__ReportsMisinstallationAtExit126(t *testing.T) {
 // A daemon-side forwarding alias is a valid way to install the stub. When its
 // session capability is missing, the reason is the absent capability, not a
 // CLI installation: telling the operator to replace the alias hides the
-// failure the acceptance carrier is checking.
+// failure the reverse-channel gate checks.
 func TestStubMissingSocketForwardingAlias__ReportsMissingCapability(t *testing.T) {
 	setStubEnv(t, "", false)
 	code, stderr := runStubWithArgs(t, []string{"tc17-echo", "PAYLOAD"})

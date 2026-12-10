@@ -13,7 +13,7 @@ import (
 
 // A daemon that cannot be reached fails the session at establishment and says
 // so. The dial seam is the only place this path can be exercised without a
-// second machine, so it is asserted here rather than left to a carrier.
+// second machine, so it is asserted here rather than left to an integration gate.
 func TestSessionDialFailure__Returns127WithDialCause(t *testing.T) {
 	dialErr := errors.New("dial unix /run/rsbx/daemon.sock: connect: no such file or directory")
 	dials := 0

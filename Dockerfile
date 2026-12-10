@@ -18,7 +18,7 @@ RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/rsbx 
  && go build -trimpath -ldflags="-s -w" -o /out/rsbx-guard ./cmd/rsbx-guard
 
 # ---- test hooks ------------------------------------------------------------
-# Acceptance carriers need one binary whose runtime-refresh negative control is
+# The dynamic-refresh negative control needs one binary with the hook
 # compiled in. It lives in its own stage and is never copied into the runtime
 # image, so a shipped client cannot be told to skip a path's ownership.
 FROM build AS testhooks
