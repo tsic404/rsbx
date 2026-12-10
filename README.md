@@ -16,6 +16,99 @@ $ rsbx                       # drop into the sandbox shell
 [rsbx] /proj $ make          # make and its children run on the daemon
 ```
 
+## Quick start
+
+A session needs Linux ≥ 5.13 with Landlock, `fusermount3`, the mount and PID
+namespaces, and `/dev/fuse`; building it needs Go ≥ 1.24. No Multica token, no
+production cluster and no installed agent are involved below.
+
+```sh
+go build -o rsbx ./cmd/rsbx
+go build -o rsbxd ./cmd/rsbxd
+CGO_ENABLED=0 go build -o rsbx-tramp ./cmd/rsbx-tramp
+CGO_ENABLED=0 go build -o rsbx-guard ./cmd/rsbx-guard
+```
+
+Install all four in one directory: `rsbx` looks for its helpers next to
+itself. `-ldflags "-X main.version=..."` stamps the client and the daemon.
+
+Check the resolved plan first. It starts nothing, mounts nothing, and needs no
+daemon:
+
+```sh
+$ ./rsbx -no-mount -config config.example.toml
+mount:       /home/you/.rsbx/sandbox
+trampoline:  /path/to/checkout/rsbx-tramp
+daemon:      /home/you/.rsbx/daemon.sock
+user ns:     true
+workspace:   none
+local (1):
+  /bin/sh
+local trees (0):
+landlock (13):
+  /.rsbx-helpers/rsbx-guard
+  ...
+```
+
+The plan names the entry shell and every runtime asset the sandbox will serve
+read-only for it; the count and the paths depend on the host. An unresolvable
+interpreter or library fails here, before a session exists.
+
+Then start a daemon and a session. Both ends can run on one host; the daemon
+owns the filesystem the session sees:
+
+```sh
+mkdir -p ~/.rsbx
+cp config.example.toml ~/.rsbx/config.toml
+log=$HOME/.rsbx/daemon.log
+rm -f "$log"
+./rsbxd -socket ~/.rsbx/daemon.sock > "$log" 2>&1 &
+daemon=$!
+i=0
+while [ "$i" -lt 50 ] && ! grep -q 'rsbxd: socket=' "$log" 2>/dev/null; do
+  if ! kill -0 "$daemon" 2>/dev/null; then
+    echo "rsbxd exited before it listened" >&2
+    [ -f "$log" ] && cat "$log" >&2
+    exit 1
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+if ! grep -q 'rsbxd: socket=' "$log" 2>/dev/null; then
+  echo "rsbxd did not listen within 5s" >&2
+  [ -f "$log" ] && cat "$log" >&2
+  kill "$daemon" 2>/dev/null
+  exit 1
+fi
+client=$PWD/rsbx
+cd /tmp
+"$client" -config ~/.rsbx/config.toml
+kill "$daemon"
+```
+
+`rsbxd` prints `rsbxd: socket=` only after it is listening, so that line is the
+readiness signal; waiting for the socket file alone would accept one left by an
+earlier run. The loop is bounded at five seconds and a daemon that exits first,
+or one that never listens, stops the sequence with its own log on stderr
+instead of a client error.
+
+`/bin/sh` is the default entry and runs on this machine; every command not on
+the local list executes on the daemon. The session starts in the directory it
+was launched from, resolved on the daemon. The entry shell prints its own
+prompt; the `[rsbx] <cwd> $` form below is illustrative.
+
+```
+[rsbx] /tmp $ pwd
+/tmp
+[rsbx] /tmp $ echo hello
+hello
+[rsbx] /tmp $ exit
+```
+
+With both ends on one host that boundary is invisible. [CI](#ci) runs them in
+separate containers and reads `/proc/1/comm` on each side, which is what makes
+placement observable.
+
 ## Two lists, two questions
 
 **Where does it run?** Decided by `local.allow`, on the absolute path of the
@@ -128,18 +221,6 @@ do not authorize independent interpreter invocations.
 * Go ≥ 1.24. Build client, daemon and helpers together: execution wire version
   2 separates the executable target from argv[0] and rejects old records.
 
-## Build
-
-```sh
-go build -o rsbx       ./cmd/rsbx
-go build -o rsbxd      ./cmd/rsbxd
-CGO_ENABLED=0 go build -o rsbx-tramp ./cmd/rsbx-tramp
-CGO_ENABLED=0 go build -o rsbx-guard ./cmd/rsbx-guard
-```
-
-Install all four in one directory; `rsbx` looks for its helpers next to
-itself. `-ldflags "-X main.version=..."` stamps the client and the daemon.
-
 ## Container image
 
 `Dockerfile` produces one image that carries both ends of the sandbox.
@@ -177,7 +258,7 @@ CI below.
 |---|---|
 | `test` | gofmt, `go vet`, `go build`, `go test -race ./...` |
 | `binaries` | all four build statically and report a version |
-| `docker` | the image builds, a real FUSE mount passes the filesystem tests, a client drives a daemon in a **separate disposable container** whose `/proj` is a mounted test volume, and the mixed-placement stand-ins pass: 11 lab checks, 4 stress checks at N concurrent sessions on one shared configuration |
+| `docker` | the image builds, a real FUSE mount passes the filesystem tests, a client drives a daemon in a **separate disposable container** whose `/proj` is a mounted test volume, and the mixed-placement stand-ins pass: 12 lab checks, 4 stress checks at N concurrent sessions on one shared configuration |
 
 The `docker` job is the only place the sandbox is exercised end to end. It
 starts `rsbxd` in its own disposable container with a test volume mounted at
@@ -205,16 +286,36 @@ On `main` the image is pushed to `ghcr.io/<owner>/rsbx`.
   digest under `exec-assets`; a replacement invalidates the snapshot instead
   of keeping a stale inode. No remote project file is ever copied there.
 
-## Tests
+## Tests and verification
 
 ```sh
 go test ./...
 ```
 
-The suite pins the decisions that are easy to get silently wrong: immutable
-file source identity, exact executable/runtime snapshot compilation, private
-session resource ownership, transport cancellation, PID1 descendant cleanup,
-execveat and argv[0]/target identity.
+The unit suite pins the decisions that are easy to get silently wrong:
+immutable file source identity, exact executable/runtime snapshot compilation,
+private session resource ownership, transport cancellation, PID1 descendant
+cleanup, execveat and argv[0]/target identity.
+
+The sandbox itself needs `/dev/fuse` and namespaces, so the live gates run in
+the `docker` CI job and in the acceptance rig:
+
+* `tests/acceptance/README.md` maps every design test case to its carrier, its
+  code evidence and the layer that can judge it; `tests/acceptance/run-all.sh`
+  runs the carriers, each in a disposable daemon container plus a client
+  container that never mounts the project volume.
+* `testdata/mixed/README.md` covers placement and load with shell stand-ins
+  (`lab.sh`, `stress.sh`) and, where the real CLIs are installed, the
+  native-CLI gate (`real.sh`).
+* Placement is read from `/proc/1/comm` on the machine that ran the process
+  and compared with the deployment's `CLIENT_INIT`/`DAEMON_INIT`, so it is
+  measured rather than asserted.
+
+The stand-in CLIs prove placement and file-source policy only; `real.sh` is
+the separate claim about installed binaries. No gate proves authenticated
+model workflows or plugin loading: no model call is made and no host
+credential is touched. Observed results and their run conditions are recorded
+alongside those gates.
 
 ## Run
 
@@ -223,31 +324,19 @@ rsbxd -socket ~/.rsbx/daemon.sock &    # on the daemon host
 rsbx -config ~/.rsbx/config.toml       # on your machine
 ```
 
-Use `rsbx -no-mount` to print the resolved plan (allowlist, mount arguments,
-namespace plan) without starting anything.
+Copy `config.example.toml` to `~/.rsbx/config.toml` and edit `[local]`; every
+setting and its constraints are documented there. `rsbx -no-mount -config
+<file>` prints the resolved plan without starting anything, as in the [quick
+start](#quick-start).
 
 ### Interactive terminals
 
 An interactive session is a real terminal session, not a pipe dressed up as
-one. The entry shell is given the controlling terminal, and the launcher makes
-its process group the foreground group before the shell reads anything.
-Observed against a live client/daemon pair:
-
-* typed input reaches the local interactive shell and is consumed there;
-* a foreground command and the session's foreground-group handoff both work
-  (a `sleep 30` started in the foreground holds the terminal until it ends);
-* raw-mode `0x03` (Ctrl-C) is delivered as a signal, not as a literal byte, so
-  a shell reports the interrupted child rather than reading `^C`;
-* the shell's previous-status variable reflects that interruption (`130`);
-* the session exits with the entry's own status (a shell that exits `23` makes
-  `rsbx` exit `23`), not with a generic success;
-* the record of this session's terminal settings — termios flags, the `c_cc`
-  control characters and the input/output speeds — is restored exactly on
-  exit, so the caller's terminal is unchanged.
-
-Those runs left no session mount or directory behind. Terminal handling is
-about the session's own descriptors; it is not evidence about any agent or
-credential flow.
+one: the entry shell gets the controlling terminal, a foreground command and
+the session's process-group handoff both work, raw-mode Ctrl-C is delivered as
+a signal, and `rsbx` exits with the entry's own status. The caller's termios
+settings are restored on exit. `tests/acceptance/TC-13/run.sh` asserts these;
+`tests/acceptance/README.md` records how each carrier runs and is classified.
 
 ## Limits worth knowing
 
@@ -279,6 +368,11 @@ credential flow.
   stable daemon path, route remotely like any other named executable.
 * **The daemon trusts the client.** It executes the authenticated sandbox's
   gateway requests; it is not a multi-tenant service.
+* **The runtime an agent needs must exist on both sides.** An agent that is
+  dynamically linked against a libc that neither side ships cannot start, and
+  the kernel reports `cannot execute: required file not found` when the ELF
+  interpreter is missing. That is a property of the agent binary and its
+  image, not a sandbox setting, and there is no runtime shim for it.
 
 ## Running coding agents inside the sandbox
 
@@ -330,89 +424,24 @@ daemon, and no failed remote read is answered from a local copy.
 exists in the daemon's tree. A missing start directory fails the session
 explicitly; rsbx never substitutes another directory.
 
-`tests/acceptance/TC-codex-home-local-delete-semantics/run.sh` covers what
-happens when a dynamic local tree moves during a mount. The tree stays local
-for the rest of the mount even when one side deletes it: a removed root is
-ENOENT rather than a stat of the dead inode, the daemon's same-named copy
-never becomes visible while the rule matches, and `mkdir` recreates the root
-with the requested mode. `unlink` of the root is `EISDIR`, `rmdir` is
-`ENOTEMPTY` unless empty, `rename` of the root is `EXDEV`, and the tree's
-structural ancestors are read-only (`EROFS`). Directory listings follow the
-same ownership before a lookup installs the tree: a locally missing name the
-glob declares is not listed from the daemon and is not prefilled from a
-listing, while a local entry shows its current mode.
+A matched local tree keeps its local ownership for the life of the mount even
+when one side deletes it: the daemon's same-named copy never becomes visible
+while the rule matches, a removed root is `ENOENT`, and `mkdir` recreates it
+with the requested mode. `tests/acceptance/TC-codex-home-local-delete-semantics`
+runs the delete, recreate and `0300 mkdir` cases.
 
-The carrier runs each case with the root created before the session was
-allocated (an allocation-time glob expansion), created after the mount and
-before the first lookup, and created by the first `mkdir`; a fourth state has
-no local root at all. `mkdir -m 0300` is exercised with `CAP_DAC_OVERRIDE` and
-`CAP_DAC_READ_SEARCH` removed, so creating a directory the worker cannot open
-read-only must still succeed. The local-missing case repeats with runtime
-refresh compiled out, where the same path must resolve on the daemon.
+## Where to go next
 
-### What is verified, and where
-
-`testdata/mixed/lab.sh` and `stress.sh` drive shell stand-ins, not real CLIs.
-They prove placement, file-source and lifecycle policy: lab reports its 11
-checks, stress its 4 checks at N concurrent sessions sharing one
-configuration. They are not evidence of agent compatibility.
-
-`testdata/mixed/real.sh` is the real-CLI gate. It names seven checks and
-reports one `OK` line each; all seven must pass for the exit status to be
-zero. Run where the installed Multica, OMP, Codex and Claude binaries and a
-live daemon exist, it checks that each binary starts from its
-controller-compiled native snapshot; that the real Multica binary writes and
-reads its own config file (`multica config set/get`, no authentication) inside
-the local tree, with that tree never visible to a remote command; and, through
-a separately named native substrate fixture (`native-proof.c`, built at
-invocation), that project executable bytes are preserved, a custom `argv[0]`
-still routes by target, a named `execveat` descriptor runs remotely, a deleted
-descriptor is refused, a remote `git` clone is visible through the local view,
-and a detached local child and a canceled session are cleaned up.
-
-`tests/acceptance/TC-16/run.sh` is the task-workspace gate. It initializes a
-workspace from a seed, starts a session in it, and checks that remote commands
-and the local view agree; that a seed overlapping `local.paths` is refused
-without writing anything; that a missing start directory fails the session
-explicitly; and that re-initialization restores the seed while keeping the
-agent's products.
-
-Observed on a Linux amd64 client against a live daemon (client and daemon in
-separate disposable containers), all gates clean with no leftover mount or
-session directory:
-
-* **Real-CLI gate: 7/7.** The four `--version` startups; the real `multica
-  config set/get` round trip, with the proof URL present in the client-side
-  JSON under an isolated local `HOME` and that same path absent from the
-  daemon's view; local-versus-remote split; placement, including a custom
-  `argv[0]` (the daemon's own init answers and the caller's name does not
-  replace the target), a named `execveat` descriptor routed remotely, and a
-  deleted descriptor refused with `EPERM` (no upload, no local fallback);
-  exact project executable and `.so` byte preservation; the remote `git`
-  clone visible through the local view; detached-child cleanup; and
-  canceled-session cleanup.
-* **Mixed-placement stand-ins: lab 11/11, and stress 4/4 at N=16 sessions
-  sharing one configuration file.**
-* **Interactive PTY:** typed input consumed by the local shell, Ctrl-C
-  (`0x03`) as a signal, the shell reporting `130`, `rsbx` exiting with the
-  entry's own status `23`, and termios flags, `c_cc` and speeds restored
-  exactly.
-* **Crash teardown:** `SIGKILL` of the controller after shell boot closed the
-  worker, the terminal reported `EIO`, this session's own mount and cache
-  directories were removed, and a fresh session on the same configuration
-  read the daemon's marker.
-* **Build and unit gates:** the full Go suite with `go vet`, a native Linux
-  amd64 build, and an arm64 cross build.
-
-None of this proves authenticated model workflows or plugin loading: no model
-call is made and no existing host credential is touched.
-
-Placement in both harnesses is read from `/proc/1/comm` — the init of the
-machine a process really runs on — and compared to the deployment's
-`CLIENT_INIT`/`DAEMON_INIT`, so the kernel's answer is what the check reports.
-
-The sandbox does not paper over a packaging problem: an agent that is
-dynamically linked against a libc neither side ships cannot start, and the
-kernel reports `cannot execute: required file not found` when the ELF
-interpreter is missing. That is a property of the agent binary and its image,
-not a sandbox setting, and there is no runtime shim for it.
+* **Authoritative design.** The approved target design — scope, contracts,
+  module responsibilities and ADRs — lives in the `rsbx-design` repository at
+  <https://gitea.tsic.top/tsic/rsbx-design>; access follows that host's
+  permissions. This README describes this implementation, not the frozen
+  design.
+* **Configuration reference.** `config.example.toml` documents each setting
+  and its constraints in place.
+* **Verification.** `tests/acceptance/README.md` and `testdata/mixed/README.md`,
+  as above.
+* **Support and feedback.** Use <https://github.com/tsic404/rsbx/issues>; the
+  repository declares no separate support or security channel.
+* **License.** No `LICENSE` file is present in this repository; ask the
+  maintainers before redistributing.
