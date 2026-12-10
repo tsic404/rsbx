@@ -26,9 +26,9 @@ END {
     }
     pct = 100 * covered / total
     printf "unit coverage: %d/%d statements = %.4f%%\n", covered, total, pct
-    printf "displayed by go tool cover: %.1f%% (floor 80.0%%)\n", pct
-    if (covered * 100 < 80 * total) {
-        printf "::error::unit coverage %d/%d statements (%.4f%%) is below the 80.0%% floor\n", covered, total, pct
+    printf "displayed by go tool cover: %.1f%% (floor 82.0%%)\n", pct
+    if (covered * 100 < 82 * total) {
+        printf "::error::unit coverage %d/%d statements (%.4f%%) is below the 82.0%% floor\n", covered, total, pct
         exit 1
     }
 }

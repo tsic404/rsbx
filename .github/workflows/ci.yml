@@ -82,12 +82,12 @@ jobs:
             cat "$RUNNER_TEMP/below.log"
             exit 1
           fi
-          grep -q "below the 80.0% floor" "$RUNNER_TEMP/below.log"
-          # Exactly 80.0% is not below the floor.
+          grep -q "below the 82.0% floor" "$RUNNER_TEMP/below.log"
+          # Exactly 82.0% is not below the floor.
           {
             echo "mode: atomic"
-            echo "gate_fixture.go:1.1,2.2 4 1"
-            echo "gate_fixture.go:3.3,4.4 1 0"
+            echo "gate_fixture.go:1.1,2.2 82 1"
+            echo "gate_fixture.go:3.3,4.4 18 0"
           } > "$RUNNER_TEMP/exact.out"
           awk -f scripts/coverage-gate.awk "$RUNNER_TEMP/exact.out"
 
