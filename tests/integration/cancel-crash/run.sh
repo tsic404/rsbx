@@ -100,6 +100,17 @@ daemon_procs(){
   printf '%s' "${n:-unknown}"
 }
 
+# daemon_zombies — zombie processes left on the daemon. A descendant whose
+# parent died first is reparented there and, until it is waited for, keeps a
+# /proc entry in state Z. A zombie has no command line, so the marker scan
+# above cannot see it.
+daemon_zombies(){
+  local n
+  n=$(acc_daemon "/bin/bash $PROBE_SCRIPT zombies" 2>/dev/null |
+    sed -n 's/^zombies=//p')
+  printf '%s' "${n:-unknown}"
+}
+
 # caller_alive PID CFG — whether PID still names the session's caller.
 caller_alive(){
   acc_exec "if [ -e /proc/$1 ] && tr '\0' ' ' < /proc/$1/cmdline 2>/dev/null | grep -qF $2; then echo alive; else echo gone; fi"
@@ -112,6 +123,8 @@ probe_smoke=$(client_state "$ACC_PREFIX-nomatch" "$ACC_PREFIX-nomatch-local" \
   || { acc_skip_all probe "the state probe did not answer on this machine"; exit 77; }
 [ "$(daemon_procs "$ACC_PREFIX-nomatch")" != unknown ] \
   || { acc_skip_all probe "the state probe did not answer on the daemon"; exit 77; }
+[ "$(daemon_zombies)" != unknown ] \
+  || { acc_skip_all probe "the zombie probe did not answer on the daemon"; exit 77; }
 
 # A resource in the daemon's tree must not be reachable from this machine: the
 # rig never mounts the project volume here, so anything the carrier finds under
@@ -139,8 +152,8 @@ run_scenario(){
   local live local_live remote_live mount_live cache_live
   local rb_start rb_end lb_start lb_end
   local final procs local_procs mounts mountdirs cachedirs
-  local remote_left rb_stop_a rb_stop_b lb_stop_a lb_stop_b
-  local why_scene= why_remote= why_detached= why_process= why_resource=
+  local remote_left daemon_zombie_left rb_stop_a rb_stop_b lb_stop_a lb_stop_b
+  local why_scene= why_remote= why_detached= why_process= why_resource= why_orphan=
 
   acc_exec "rm -rf $work && mkdir -p $work" >/dev/null 2>&1
   acc_daemon "rm -rf $remote && mkdir -p $remote" >/dev/null 2>&1
@@ -170,6 +183,7 @@ run_scenario(){
     acc_skip "$prefix-reaps-detached-local-descendant" "not judged: the scene never started"
     acc_skip "$prefix-leaves-no-session-process" "not judged: the scene never started"
     acc_skip "$prefix-releases-session-resources" "not judged: the scene never started"
+    acc_skip "$prefix-reaps-orphaned-daemon-descendant" "not judged: the scene never started"
     return 1
   fi
 
@@ -253,7 +267,8 @@ run_scenario(){
        [ "$(record_value "$state" mounts)" = 0 ] &&
        [ "$(record_value "$state" mountdirs)" = 0 ] &&
        [ "$(record_value "$state" cachedirs)" = 0 ] &&
-       [ "$(daemon_procs "$remote_mark")" = 0 ]; then
+       [ "$(daemon_procs "$remote_mark")" = 0 ] &&
+       [ "$(daemon_zombies)" = 0 ]; then
       settled=1
       break
     fi
@@ -267,14 +282,15 @@ run_scenario(){
   mountdirs=$(record_value "$final" mountdirs)
   cachedirs=$(record_value "$final" cachedirs)
   remote_left=$(daemon_procs "$remote_mark")
+  daemon_zombie_left=$(daemon_zombies)
   rb_stop_a=$(beat_size daemon "$remote/remote.beat")
   lb_stop_a=$(beat_size client "$work/detached.beat")
   sleep 0.6
   rb_stop_b=$(beat_size daemon "$remote/remote.beat")
   lb_stop_b=$(beat_size client "$work/detached.beat")
 
-  printf '    after: settled=%s processes=%s (local=%s) mounts=%s dirs mount=%s cache=%s remote=%s\n' \
-    "${settled:-0}" "$procs" "$local_procs" "$mounts" "$mountdirs" "$cachedirs" "$remote_left"
+  printf '    after: settled=%s processes=%s (local=%s) mounts=%s dirs mount=%s cache=%s remote=%s zombies=%s\n' \
+    "${settled:-0}" "$procs" "$local_procs" "$mounts" "$mountdirs" "$cachedirs" "$remote_left" "$daemon_zombie_left"
   printf '    after beats: remote=%s->%s detached=%s->%s\n' \
     "$rb_stop_a" "$rb_stop_b" "$lb_stop_a" "$lb_stop_b"
   acc_get "$work/session.log" | sed 's/^/    session: /'
@@ -286,6 +302,7 @@ run_scenario(){
     acc_skip "$prefix-reaps-detached-local-descendant" "not judged: $why_scene"
     acc_skip "$prefix-leaves-no-session-process" "not judged: $why_scene"
     acc_skip "$prefix-releases-session-resources" "not judged: $why_scene"
+    acc_skip "$prefix-reaps-orphaned-daemon-descendant" "not judged: $why_scene"
     return 0
   fi
   acc_ok "$prefix-scene-live-and-escaped"
@@ -312,6 +329,11 @@ run_scenario(){
   elif [ "${cachedirs:-1}" -ne 0 ]; then
     why_resource="the session's cache directory is still allocated"
   fi
+  if [ "$daemon_zombie_left" = unknown ]; then
+    why_orphan="the zombie probe did not answer on the daemon"
+  elif [ "${daemon_zombie_left:-0}" -gt 0 ]; then
+    why_orphan="a descendant was reparented to the daemon and left as a zombie ($daemon_zombie_left)"
+  fi
 
   if [ -z "$why_remote" ]; then
     acc_ok "$prefix-terminates-remote-command"
@@ -332,6 +354,11 @@ run_scenario(){
     acc_ok "$prefix-releases-session-resources"
   else
     acc_fail "$prefix-releases-session-resources" "$why_resource"
+  fi
+  if [ -z "$why_orphan" ]; then
+    acc_ok "$prefix-reaps-orphaned-daemon-descendant"
+  else
+    acc_fail "$prefix-reaps-orphaned-daemon-descendant" "$why_orphan"
   fi
   return 0
 }

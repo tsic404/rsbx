@@ -147,7 +147,7 @@ func (s *Server) execPipes(c net.Conn, req *proto.ExecReq, sess *session) {
 	cmd.Stdout = outW
 	cmd.Stderr = errW
 	sess.commandStarted()
-	if err := cmd.Start(); err != nil {
+	if err := defaultChildReaper.start(cmd); err != nil {
 		sess.commandFinished()
 		stdin.Close()
 		outR.Close()
@@ -252,7 +252,7 @@ func (s *Server) execPipes(c net.Conn, req *proto.ExecReq, sess *session) {
 	// Wait exactly once so the reported status is the real one. Wait does not
 	// manage the stdout/stderr pipes, so it cannot drop their buffered output:
 	// we drain both to EOF first, then report.
-	_ = cmd.Wait()
+	_ = defaultChildReaper.wait(cmd)
 	sess.commandFinished()
 	pumps.Wait()
 	send(proto.TExit, proto.ExitPayload(waitStatus(cmd)))
@@ -281,7 +281,7 @@ func (s *Server) execTTY(c net.Conn, req *proto.ExecReq, sess *session) {
 	// signalling -pid reaches the whole tree.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	sess.commandStarted()
-	if err := cmd.Start(); err != nil {
+	if err := defaultChildReaper.start(cmd); err != nil {
 		sess.commandFinished()
 		slave.Close()
 		proto.WriteFrame(c, proto.TErr, []byte(fmt.Sprintf("rsbxd: exec %s: %v", req.Target, err)))
@@ -348,7 +348,7 @@ func (s *Server) execTTY(c net.Conn, req *proto.ExecReq, sess *session) {
 
 	// Wait for the child to exit naturally, then let the pump observe the
 	// hangup and drain the last bytes before reporting the real status.
-	_ = cmd.Wait()
+	_ = defaultChildReaper.wait(cmd)
 	sess.commandFinished()
 	<-pumpDone
 	send(proto.TExit, proto.ExitPayload(waitStatus(cmd)))

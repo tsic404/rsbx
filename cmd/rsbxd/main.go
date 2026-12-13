@@ -36,6 +36,13 @@ func main() {
 		fmt.Println("rsbxd", version)
 		return
 	}
+
+	// A command's descendants can outlive its process group: without a
+	// subreaper the daemon never learns they ended, and their exit status
+	// stays pending. Claim them before any command can be started.
+	if err := daemon.StartChildReaper(); err != nil {
+		log.Fatal(err)
+	}
 	srv := &daemon.Server{}
 	if *listen != "" {
 		config, err := rpc.TLSConfig(*ca, *cert, *key, "", true, *skipVerify)
