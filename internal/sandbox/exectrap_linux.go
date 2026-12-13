@@ -454,7 +454,7 @@ func (t *tracer) sessionReport(s traceStop, recorded bool) error {
 func seizeThread(pid int) error {
 	_, _, errno := unix.Syscall6(unix.SYS_PTRACE, unix.PTRACE_SEIZE, uintptr(pid), 0, traceOptions, 0, 0)
 	if errno != 0 {
-		return fmt.Errorf("seize thread %d: %w", pid, errno)
+		return fmt.Errorf("ptrace seize thread %d: %w", pid, errno)
 	}
 	return nil
 }
