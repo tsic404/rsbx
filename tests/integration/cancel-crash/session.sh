@@ -39,6 +39,10 @@ printf 'MARK=%s\nINIT=%s\nPID=%s\nPGRP=%s\nSID=%s\n' \
 ( exec -a "$mark-remote" /bin/sh -c '
     IFS= read -r i < /proc/1/comm
     printf "INIT=%s\n" "$i" > "$0"
+    # A long-lived descendant of this command. The shell dies first when the
+    # session ends, so this sleep is reparented; it has to be collected, and a
+    # zombie has no command line for the marker scan to match.
+    /bin/sleep 300 &
     while :; do
       printf "tick\n" >> "$1"
       sleep 0.2
