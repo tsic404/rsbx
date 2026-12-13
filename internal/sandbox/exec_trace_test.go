@@ -555,7 +555,7 @@ func TestPathIdentity__ReportsModeAndRefusesMissingPaths(t *testing.T) {
 }
 
 func TestSeizeThread__ReportsFailureForUnreachablePID(t *testing.T) {
-	if err := seizeThread(1 << 30); err == nil || !strings.Contains(err.Error(), "seize thread") {
+	if err := seizeThread(1 << 30); err == nil || !strings.Contains(err.Error(), "ptrace seize thread") {
 		t.Fatalf("seizing an unreachable pid = %v", err)
 	}
 }

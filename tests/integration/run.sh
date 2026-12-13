@@ -181,6 +181,8 @@ GATES=(
   dynamic-local-allocation
   dynamic-local-post-mount
   dynamic-local-delete
+  capability-missing
+  pipe-session
 )
 if [ $# -gt 0 ]; then
   GATES=("$@")
