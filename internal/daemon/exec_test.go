@@ -324,6 +324,111 @@ func TestTTYExecInputResizeAndSignal__EchoesInputThenExitsBySignal(t *testing.T)
 	}
 }
 
+// An interrupt character is aimed at the terminal's foreground group, so a
+// shell that moves its foreground job onto a new group still receives the
+// signal there; caller-named signals stay on the session leader, and a
+// terminal without a readable foreground group falls back to the leader.
+func TestTTYSignalGroup__RoutesControlSignalsToForegroundGroup(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGQUIT,
+		syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU} {
+		if got := ttySignalGroup(sig, 40, 77); got != -77 {
+			t.Errorf("control signal %v targeted group %d, want the foreground group -77", sig, got)
+		}
+		if got := ttySignalGroup(sig, 40, 0); got != -40 {
+			t.Errorf("control signal %v without a foreground group targeted %d, want -40", sig, got)
+		}
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGKILL} {
+		if got := ttySignalGroup(sig, 40, 77); got != -40 {
+			t.Errorf("caller-named signal %v targeted group %d, want the session group -40", sig, got)
+		}
+	}
+}
+
+// With the real daemon serving a pty, an interrupt must reach the foreground
+// job the interactive shell created, not the shell's own process group. The
+// command prints a marker after the shell has moved it to the foreground; the
+// prompt returning and $? reporting 130 prove the job took the signal.
+func TestTTYExecInteractiveShell__InterruptReachesForegroundJob(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration: a real pseudo-terminal is not a unit test")
+	}
+	client, server := net.Pipe()
+	go (&Server{Logf: func(string, ...any) {}}).ServeConn(server)
+	t.Cleanup(func() { client.Close() })
+	if err := client.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	frames := make(chan proto.Frame, 128)
+	go func() {
+		defer close(frames)
+		for {
+			f, err := proto.ReadFrame(client)
+			if err != nil {
+				return
+			}
+			frames <- f
+		}
+	}()
+	req := &proto.ExecReq{
+		Target: "/bin/sh",
+		Argv:   []string{"/bin/sh", "-i"},
+		Env:    []string{"PS1=READY> ", "PATH=/usr/bin:/bin"},
+		TTY:    true,
+		Rows:   24,
+		Cols:   80,
+	}
+	covDWrite(t, client, proto.TExec, req.Encode())
+	if f := awaitDaemonFrame(t, frames); f.Type != proto.TReady {
+		t.Fatalf("first frame = %#x, want TReady", f.Type)
+	}
+	var output bytes.Buffer
+	readUntil := func(marker string) {
+		t.Helper()
+		timer := time.NewTimer(covDTimeout)
+		defer timer.Stop()
+		for !strings.Contains(output.String(), marker) {
+			select {
+			case f, ok := <-frames:
+				if !ok {
+					t.Fatalf("daemon closed the connection before %q: %q", marker, output.String())
+				}
+				switch f.Type {
+				case proto.TTty:
+					output.Write(f.Payload)
+				case proto.TExit:
+					t.Fatalf("shell exited (%d) before %q: %q", proto.ParseExit(f.Payload), marker, output.String())
+				}
+			case <-timer.C:
+				t.Fatalf("terminal output never showed %q: %q", marker, output.String())
+			}
+		}
+	}
+	readUntil("READY> ")
+	output.Reset()
+	covDWrite(t, client, proto.TTty, []byte("sh -c 'echo $((40+2))-FG; exec sleep 30'\n"))
+	readUntil("42-FG")
+	covDWrite(t, client, proto.TSig, sigFrame(syscall.SIGINT))
+	output.Reset()
+	readUntil("READY> ")
+	output.Reset()
+	covDWrite(t, client, proto.TTty, []byte("echo $?\n"))
+	readUntil("130")
+	covDWrite(t, client, proto.TTty, []byte("exit 0\n"))
+	for {
+		f := awaitDaemonFrame(t, frames)
+		switch f.Type {
+		case proto.TTty:
+			output.Write(f.Payload)
+		case proto.TExit:
+			if code := proto.ParseExit(f.Payload); code != 0 {
+				t.Fatalf("shell exit status = %d, want 0: %q", code, output.String())
+			}
+			return
+		}
+	}
+}
+
 // awaitDaemonFrame receives the next frame from a collector goroutine, failing
 // instead of hanging if the daemon stops producing them.
 func awaitDaemonFrame(t *testing.T, frames <-chan proto.Frame) proto.Frame {
