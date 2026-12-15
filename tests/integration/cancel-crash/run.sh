@@ -33,6 +33,7 @@ cd "$ACC_DIR" || exit 1
 
 ACC_PREFIX=acc-scene-$$
 ACC_SESSION_TIMEOUT=300
+LIVE_BEAT_BUDGET=5
 acc_init cancel-crash
 trap acc_rig_cleanup EXIT
 
@@ -81,6 +82,31 @@ beat_size(){
     client) acc_exec "stat -c%s $(printf '%q' "$2") 2>/dev/null || echo 0" ;;
     daemon) acc_daemon "stat -c%s $(printf '%q' "$2") 2>/dev/null || echo 0" ;;
   esac
+}
+
+# wait_beat_growth SIDE PATH START — wait for the heartbeat to grow past START,
+# bounded by seconds. START is the caller's own sample, so the size reported as
+# the baseline and the size compared against are the same observation.
+#
+# Prints the last size sampled and returns 0 when it advanced, 1 when the budget
+# elapsed with it flat. The heartbeat's own period is 0.2 s, but the process that
+# ticks it runs inside the sandbox and is stopped around every exec boundary. A
+# fixed window cannot promise a tick inside it, so liveness is judged by an
+# observed advance within a bound instead of by one sampled window; a descendant
+# that never advances still exhausts the bound and is reported.
+wait_beat_growth(){
+  local side=$1 path=$2 start=$3 budget=$4 i=0 b=$3
+  while [ "$i" -lt $((budget * 10)) ]; do
+    sleep 0.1
+    b=$(beat_size "$side" "$path")
+    if [ "$b" -gt "$start" ]; then
+      printf '%s' "$b"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  printf '%s' "$b"
+  return 1
 }
 
 # client_state PREFIX LOCAL_MARK MOUNT_PREFIX MOUNT_BASE CACHE_BASE —
@@ -150,7 +176,7 @@ run_scenario(){
   local entry_init detached_init remote_init
   local entry_pgrp detached_pid detached_pgrp detached_sid
   local live local_live remote_live mount_live cache_live
-  local rb_start rb_end lb_start lb_end
+  local rb_start rb_end lb_start lb_end rb_advanced= lb_advanced=
   local final procs local_procs mounts mountdirs cachedirs
   local remote_left daemon_zombie_left rb_stop_a rb_stop_b lb_stop_a lb_stop_b
   local why_scene= why_remote= why_detached= why_process= why_resource= why_orphan=
@@ -206,9 +232,12 @@ run_scenario(){
 
   rb_start=$(beat_size daemon "$remote/remote.beat")
   lb_start=$(beat_size client "$work/detached.beat")
-  sleep 0.6
-  rb_end=$(beat_size daemon "$remote/remote.beat")
-  lb_end=$(beat_size client "$work/detached.beat")
+  if rb_end=$(wait_beat_growth daemon "$remote/remote.beat" "$rb_start" "$LIVE_BEAT_BUDGET"); then
+    rb_advanced=1
+  fi
+  if lb_end=$(wait_beat_growth client "$work/detached.beat" "$lb_start" "$LIVE_BEAT_BUDGET"); then
+    lb_advanced=1
+  fi
 
   printf '    entry:    %s\n' "$(printf '%s' "$entry_rec" | tr '\n' ' ')"
   printf '    detached: %s\n' "$(printf '%s' "$detached_rec" | tr '\n' ' ')"
@@ -237,8 +266,8 @@ run_scenario(){
     why_scene="no process on this machine carried the descendant's marker while the session was up"
   elif [ "${remote_live:-0}" -lt 1 ]; then
     why_scene="no process on the daemon carried the remote command's marker while the session was up"
-  elif [ "$rb_end" -le "$rb_start" ] || [ "$lb_end" -le "$lb_start" ]; then
-    why_scene="the long command or the descendant was not executing before the ending"
+  elif [ -z "$rb_advanced" ] || [ -z "$lb_advanced" ]; then
+    why_scene="the long command or the descendant did not advance its heartbeat within ${LIVE_BEAT_BUDGET} s before the ending (remote $rb_start->$rb_end, detached $lb_start->$lb_end)"
   elif [ "${mount_live:-0}" -lt 1 ] || [ "${cache_live:-0}" -lt 1 ]; then
     why_scene="the live session allocated no mount/cache directory to release (mount=$mount_live cache=$cache_live)"
   elif [ "$(caller_alive "$(acc_exec "cat $work/caller.pid")" "$cfg")" != alive ]; then
