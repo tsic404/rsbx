@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 
 	"rsbx/internal/proto"
 	"rsbx/internal/pty"
@@ -318,11 +319,21 @@ func (s *Server) execTTY(c net.Conn, req *proto.ExecReq, sess *session) {
 	}()
 
 	// Handle input, resizes and signals until the connection goes away. A
-	// disconnect kills the tree so nothing outlives the session.
+	// disconnect kills the tree so nothing outlives the session. The reader is
+	// joined before the pty is closed: it may still address the master while
+	// the child's exit is being reported.
+	stopping := make(chan struct{})
+	controlDone := make(chan struct{})
 	go func() {
+		defer close(controlDone)
 		for {
 			f, err := proto.ReadFrame(c)
 			if err != nil {
+				select {
+				case <-stopping:
+					return
+				default:
+				}
 				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 				return
 			}
@@ -340,7 +351,9 @@ func (s *Server) execTTY(c net.Conn, req *proto.ExecReq, sess *session) {
 				}
 			case proto.TSig:
 				if len(f.Payload) >= 4 {
-					syscall.Kill(-cmd.Process.Pid, decodeSignal(f.Payload))
+					sig := decodeSignal(f.Payload)
+					fg, _ := pty.GetForegroundGroup(master)
+					syscall.Kill(ttySignalGroup(sig, cmd.Process.Pid, fg), sig)
 				}
 			}
 		}
@@ -352,6 +365,32 @@ func (s *Server) execTTY(c net.Conn, req *proto.ExecReq, sess *session) {
 	sess.commandFinished()
 	<-pumpDone
 	send(proto.TExit, proto.ExitPayload(waitStatus(cmd)))
+	// The child is gone; unblock the reader and join it before the deferred
+	// close releases the pty.
+	close(stopping)
+	_ = c.SetReadDeadline(time.Now())
+	<-controlDone
+}
+
+// terminalGeneratedSignal reports whether the terminal driver produces sig
+// from a control character. Those signals are aimed at the terminal's current
+// foreground group; a caller-named signal addresses the session's own group.
+func terminalGeneratedSignal(sig syscall.Signal) bool {
+	switch sig {
+	case syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU:
+		return true
+	}
+	return false
+}
+
+// ttySignalGroup resolves the process group a signal must reach. A shell that
+// owns its pty moves the foreground group with each job, so the session
+// leader's group is not where an interrupt character is aimed.
+func ttySignalGroup(sig syscall.Signal, leader, foreground int) int {
+	if terminalGeneratedSignal(sig) && foreground > 0 {
+		return -foreground
+	}
+	return -leader
 }
 
 // decodeSignal reads the 4-byte big-endian i32 signal id in a TSig frame.

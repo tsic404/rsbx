@@ -12,6 +12,7 @@ const (
 	tiocgptn   = 0x80045430
 	tiocsptlck = 0x40045431
 	tiocswinsz = 0x5414
+	tiocgpgrp  = 0x540f
 )
 
 type winsize struct{ Rows, Cols, Xpixel, Ypixel uint16 }
@@ -63,4 +64,14 @@ func GetWinsize(f *os.File) (rows, cols uint16) {
 		return 0, 0
 	}
 	return ws.Rows, ws.Cols
+}
+
+// GetForegroundGroup returns the process group that owns input on the
+// terminal, whether f is the slave or its master side.
+func GetForegroundGroup(f *os.File) (int, error) {
+	var n int32
+	if err := ioctl(f.Fd(), tiocgpgrp, unsafe.Pointer(&n)); err != nil {
+		return 0, err
+	}
+	return int(n), nil
 }
