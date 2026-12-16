@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"rsbx/internal/pty"
 )
 
 // terminalOwnership is only meaningful for an owned tty. A pipe must never be
@@ -32,13 +34,13 @@ func TestTerminalOwnershipOnPipe__ReportsNoOwner(t *testing.T) {
 // tcsetpgrp cannot be issued to a descriptor that is not a terminal; the
 // signal-mask dance must still report the ioctl failure instead of leaving the
 // caller's mask blocked.
-func TestSetTerminalGroupOnPipe__ReportsIoctlFailure(t *testing.T) {
+func TestSetForegroundGroupOnPipe__ReportsIoctlFailure(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.Close(); w.Close() })
-	if err := setTerminalGroup(int(r.Fd()), 0); err == nil {
+	if err := pty.SetForegroundGroup(int(r.Fd()), 0); err == nil {
 		t.Fatal("foreground group set on a pipe was reported as success")
 	}
 }

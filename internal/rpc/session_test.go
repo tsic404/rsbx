@@ -367,3 +367,123 @@ func TestRunSessionStdinFrameWriteFailure__StopsReader(t *testing.T) {
 		t.Fatal("the stdin writer never attempted its frame")
 	}
 }
+
+// The before-read hook runs before every read of the caller's stdin, so the
+// caller can re-check its terminal ownership in time; the file-backed reader
+// keeps its own cancellation and joining, which a caller-supplied wrapper would
+// lose.
+func TestRunSessionBeforeRead__RunsBeforeEachReadAndKeepsFileStdinJoinable(t *testing.T) {
+	input, err := os.CreateTemp(t.TempDir(), "stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.WriteString("abc"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+
+	var mu sync.Mutex
+	hookCalls := 0
+	hooked := make(chan int, 4)
+	_, target := covSessionExecRequest(t, func(conn net.Conn, _ *proto.ExecReq) {
+		for {
+			f, err := proto.ReadFrame(conn)
+			if err != nil {
+				return
+			}
+			if f.Type != proto.TStdin {
+				return
+			}
+			mu.Lock()
+			calls := hookCalls
+			mu.Unlock()
+			hooked <- calls
+			if len(f.Payload) == 0 {
+				proto.WriteFrame(conn, proto.TExit, proto.ExitPayload(0))
+				return
+			}
+		}
+	})
+	code, err := RunSessionContextBeforeRead(context.Background(), target, &proto.ExecReq{
+		Target: "/bin/cat",
+		Argv:   []string{"/bin/cat"},
+	}, input, io.Discard, io.Discard, TerminalHooks{BeforeWait: func() {
+		mu.Lock()
+		hookCalls++
+		mu.Unlock()
+	}})
+	if err != nil || code != 0 {
+		t.Fatalf("session = (%d, %v), want (0, nil)", code, err)
+	}
+	if got := awaitRPC(t, hooked); got < 1 {
+		t.Fatalf("hook calls before the first stdin frame = %d, want at least the read that produced it", got)
+	}
+	if got := awaitRPC(t, hooked); got < 2 {
+		t.Fatalf("hook calls before the EOF sentinel = %d, want a call per read", got)
+	}
+}
+
+// A job already waiting for input must still re-read its terminal ownership: a
+// foreground handover sends neither a byte nor a signal, so a hook that ran
+// only when a read starts would leave the first key on the old rules.
+func TestRunSessionBeforeRead__RereadsOwnershipWhileWaiting(t *testing.T) {
+	input, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	defer writer.Close()
+	var mu sync.Mutex
+	calls := 0
+	_, target := covSessionExecRequest(t, func(conn net.Conn, _ *proto.ExecReq) {
+		for {
+			f, err := proto.ReadFrame(conn)
+			if err != nil {
+				return
+			}
+			if f.Type != proto.TStdin {
+				return
+			}
+			if len(f.Payload) == 0 {
+				proto.WriteFrame(conn, proto.TExit, proto.ExitPayload(0))
+				return
+			}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go func() {
+		// Nothing is written for a while: only the hook can produce a re-read.
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			mu.Lock()
+			rechecked := calls
+			mu.Unlock()
+			if rechecked >= 3 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		_, _ = writer.Write([]byte("x"))
+		_ = writer.Close()
+	}()
+	code, err := RunSessionContextBeforeRead(ctx, target, &proto.ExecReq{
+		Target: "/bin/cat",
+		Argv:   []string{"/bin/cat"},
+	}, input, io.Discard, io.Discard, TerminalHooks{BeforeWait: func() {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+	}})
+	if err != nil || code != 0 {
+		t.Fatalf("session = (%d, %v), want (0, nil)", code, err)
+	}
+	mu.Lock()
+	rechecked := calls
+	mu.Unlock()
+	if rechecked < 3 {
+		t.Fatalf("hook calls while the read waited = %d, want a re-read before any input arrived", rechecked)
+	}
+}

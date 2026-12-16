@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"rsbx/internal/proto"
+	"rsbx/internal/pty"
 )
 
 const traceOptions = unix.PTRACE_O_TRACESYSGOOD | unix.PTRACE_O_TRACESECCOMP |
@@ -126,9 +127,14 @@ type tracer struct {
 	// pending holds buffered reports that were captured before a terminal wait
 	// error, so the error cannot overtake an exit status the session needs.
 	pending   []traceStop
-	timer     *time.Timer
+	timer     launchKillTimer
 	deadlineC <-chan time.Time
 	deadline  time.Time
+	// newTimer injects the supervisor timer in tests; production uses the
+	// wall-clock timer. killRemaining is the final straggler kill and is
+	// injectable so tests do not broadcast SIGKILL in the test namespace.
+	newTimer      launchTimerFactory
+	killRemaining func()
 
 	// reverseGroups are the guarded bootstraps the supervisor started for
 	// stub-driven commands. They are not the entry: their exit is reported
@@ -145,6 +151,84 @@ type tracer struct {
 	// session is the token every command routed to the daemon carries, so the
 	// daemon can announce it to this session's filesystem view.
 	session string
+	// terminalBase is the initiator's mode for the passthrough a proxy holds:
+	// the terminal's own mode when that proxy took over, so a nested job
+	// inherits it instead of the raw passthrough. terminalBasePID and
+	// terminalBaseGroup name the proxy and its group: a like-flagged mode with
+	// no proxy in front is the owner's own setting, and the snapshot must not
+	// answer for it.
+	terminalBase      *unix.Termios
+	terminalBasePID   int
+	terminalBaseGroup int
+	// terminalHolderExited records the exit of the proxy that last held the
+	// terminal. While it is alive, the entry-exit wind-down waits for it: it
+	// may be finishing the handback and the failure report the client's
+	// status depends on, and the grace deadline still bounds the wait.
+	terminalHolderExited bool
+	// hb is the session's handback coordinator (M-3); nil for pipe sessions.
+	// The main loop owns it and applies every control event in order, so
+	// takeover, admission, credentials, reports and settlement serialize with
+	// the entry's and proxies' exit events. hbEvents delivers the control
+	// frames from the server goroutine.
+	hb       *handbackCoordinator
+	hbEvents <-chan handbackEvent
+	// escalation records that the current timer is the t0+28s escalation;
+	// a later expiry falls back to the ordinary straggler signal.
+	escalation bool
+	// entryKilled records that the supervisor terminated the entry process on
+	// a latched real failure (never the failed proxy itself when it is the
+	// entry).
+	entryKilled bool
+	// windDown signals the session's remaining processes once the entry has
+	// exited (or a deferred wind-down is released). It is a field so the tests
+	// can record the ordering; the production value signals only when this
+	// process is the session's PID 1.
+	windDown func()
+	// woundDown records that the wind-down signal was sent, so the deferred
+	// release and any later exit report cannot send it twice.
+	woundDown bool
+}
+
+// terminalMode reads the terminal a new proxy is about to inherit. The mode in
+// effect now is the initiator's setting, except while a proxy holds it in byte
+// passthrough: there the setting that proxy took over from is the initiator's,
+// not the raw passthrough a nested job must never inherit.
+func (t *tracer) terminalMode(pid int) *unix.Termios {
+	spec := t.reverseSpec
+	if spec == nil || !spec.ManageTTY || spec.TerminalFD < 0 {
+		return nil
+	}
+	current, err := unix.IoctlGetTermios(spec.TerminalFD, unix.TCGETS)
+	if err != nil {
+		return nil
+	}
+	foreground, _ := unix.IoctlGetInt(spec.TerminalFD, unix.TIOCGPGRP)
+	if proxyHoldsTerminal(current, t.terminalBase, foreground, t.terminalBasePID, t.terminalBaseGroup) {
+		return t.terminalBase
+	}
+	// No proxy holds the terminal, so this mode is the initiator's own and this
+	// job is the proxy that will take it over.
+	if group, err := unix.Getpgid(pid); err == nil {
+		t.terminalBase, t.terminalBasePID, t.terminalBaseGroup = current, pid, group
+		t.terminalHolderExited = false
+	}
+	return current
+}
+
+// proxyHoldsTerminal reports whether a takeover snapshot still describes the
+// terminal in front of a new job. Mode equality alone cannot say so: an owner
+// can set the same raw flags itself, and a dead proxy leaves its group id
+// behind as the terminal's foreground. The proxy must still exist, its group
+// must still own the foreground, and the mode must still be the passthrough it
+// installed.
+func proxyHoldsTerminal(current, base *unix.Termios, foreground, pid, group int) bool {
+	if base == nil || pid <= 0 || group <= 0 || foreground != group {
+		return false
+	}
+	if err := unix.Kill(pid, 0); err != nil {
+		return false
+	}
+	return pty.IsPassthrough(current, base)
 }
 
 // localTarget reports whether a reverse caller asked for a program the
@@ -270,7 +354,7 @@ func (t *tracer) spawnReverse(spec *launchSpec, req *proto.ExecReq, reply chan<-
 	return nil
 }
 
-func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
+func runTraced(spec *launchSpec, server *gatewayServer, hb *handbackRuntime) (int, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if os.Getpid() != 1 {
@@ -297,6 +381,11 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 		defer reverse.Close()
 	}
 	t := &tracer{policy: policy, server: server, tasks: map[int]*traceTask{}, permits: map[int]scriptPermit{}, decisions: map[int]execDecision{}, signals: make(chan os.Signal, 32), reports: make(chan traceStop, 32), done: make(chan error, 1), waitDone: make(chan struct{}), reverseGroups: map[int]bool{}, reverseStatus: map[int]chan int{}, reverseJobs: jobs, session: spec.Session}
+	if hb != nil {
+		t.hb = hb.coord
+		t.hbEvents = hb.events
+	}
+	t.windDown = t.signalOthers
 	t.reverseSpec = spec
 	defer func() {
 		if t.timer != nil {
@@ -350,7 +439,7 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 			t.killAndReap()
 			return 126, fmt.Errorf("invalid inherited terminal descriptor")
 		}
-		if err := setTerminalGroup(spec.TerminalFD, t.entry); err != nil {
+		if err := pty.SetForegroundGroup(spec.TerminalFD, t.entry); err != nil {
 			t.killAndReap()
 			return 126, fmt.Errorf("assign terminal to entry process group: %w", err)
 		}
@@ -409,6 +498,9 @@ func runTraced(spec *launchSpec, server *gatewayServer) (int, error) {
 				continue
 			}
 			if errors.Is(err, unix.ECHILD) {
+				if t.hb != nil {
+					return t.hb.sessionStatus(t.code), nil
+				}
 				return t.code, nil
 			}
 			if err != nil {
@@ -494,9 +586,13 @@ func (t *tracer) handleSignal(sig os.Signal) {
 	if !ok {
 		return
 	}
-	// kill(-1) is namespace-scoped and excludes PID 1. A descendant that
-	// called setsid/setpgid is still signalled and killed with the session.
-	_ = unix.Kill(-1, s)
+	// A terminating forwarded signal is a session wind-down: registered
+	// proxy instances stay protected until the t0+28s escalation (M-3).
+	if terminatingSignal(sig) && os.Getpid() == 1 {
+		t.signalSession(s)
+	} else {
+		_ = unix.Kill(-1, s)
+	}
 	if terminatingSignal(sig) {
 		t.armDeadline()
 	}
@@ -568,9 +664,16 @@ func (t *tracer) receive() (traceStop, error) {
 		case sig := <-t.signals:
 			t.handleSignal(sig)
 		case <-t.deadlineC:
-			// A fired grace timer means the session's wind-down ran out of
-			// patience. The timer is one-shot, so this kill happens once.
-			_ = unix.Kill(-1, unix.SIGKILL)
+			if err := t.handleDeadline(); err != nil {
+				return traceStop{}, err
+			}
+			continue
+		case ev := <-t.hbEvents:
+			if err := t.processReadyExitReports(); err != nil {
+				return traceStop{}, err
+			}
+			t.hb.handleEvent(ev)
+			t.terminateEntryOnFailure()
 		case job := <-reverseCh:
 			// Hand the request to the main loop instead of servicing it here:
 			// the bootstrap freezes every descendant, which must not overlap
@@ -597,16 +700,174 @@ func (t *tracer) holdBufferedReports(err error) {
 	}
 }
 
-// armDeadline starts the single grace timer the session gets after a
-// terminating signal or the entry program's exit. Only the first call wins,
-// matching the one-shot wind-down the session always had.
+// armDeadline starts the ordinary grace timer for a terminating signal, when
+// no entry-exit t0 schedule applies. It never replaces the escalation timer.
 func (t *tracer) armDeadline() {
-	if !t.deadline.IsZero() {
+	if t.escalation || !t.deadline.IsZero() {
 		return
 	}
-	t.deadline = time.Now().Add(sessionGrace)
-	t.timer = time.NewTimer(sessionGrace)
-	t.deadlineC = t.timer.C
+	grace := sessionGrace
+	t.deadline = time.Now().Add(grace)
+	t.newTracerTimer(grace)
+}
+
+func (t *tracer) newTracerTimer(d time.Duration) {
+	factory := t.newTimer
+	if factory == nil {
+		factory = newRealLaunchTimer
+	}
+	t.timer = factory(d)
+	t.deadlineC = t.timer.Channel()
+}
+
+// handleDeadline applies the supervisor's production timer decision: the
+// t0+28s escalation when one is armed, otherwise the final straggler kill.
+func (t *tracer) handleDeadline() error {
+	if t.escalation && t.hb != nil {
+		return t.escalateProxies()
+	}
+	if t.killRemaining != nil {
+		t.killRemaining()
+	} else {
+		_ = unix.Kill(-1, unix.SIGKILL)
+	}
+	if t.hb != nil {
+		t.hb.notifyCleanupStarted()
+	}
+	return nil
+}
+
+// armEntryDeadline arms the entry-exit cleanup schedule: with a handback
+// coordinator the only escalation point is t0+28s (M-3), never an ordinary
+// 12s grace already armed by a terminating signal, and no protected proxy may
+// be truncated before it.
+func (t *tracer) armEntryDeadline() {
+	if t.hb != nil && t.hb.hasT0 {
+		if t.escalation {
+			return
+		}
+		if t.timer != nil {
+			t.timer.Stop()
+		}
+		t.escalation = true
+		remain := time.Duration(t.hb.t0 + handbackEscalationNs - t.hb.current())
+		if remain < 0 {
+			remain = 0
+		}
+		t.deadline = time.Now().Add(remain)
+		t.newTracerTimer(remain)
+		return
+	}
+	t.armDeadline()
+}
+
+// escalateProxies applies the t0+28s escalation: ready exit events are
+// consumed first (including events simultaneously ready with the timer), then
+// only the still-live registered proxy instances are SIGKILLed through their
+// bound pidfds. A taken-over unsettled target whose signal outcome is live
+// registers the wind-down timeout; an exited instance records none. A live
+// send failure records the target's timeout in place and never aborts the
+// supervisor loop, so later exit reports still pass through note/exitEvent,
+// real failures keep precedence and an ordinary entry status is preserved.
+// The full cleanup grace starts after this per-instance escalation finishes
+// and its actual endpoint is shared with the outer cancel watcher.
+func (t *tracer) escalateProxies() error {
+	if err := t.processReadyExitReports(); err != nil {
+		return err
+	}
+	targets := t.hb.escalationTargets()
+	for _, target := range targets {
+		_ = t.hb.signalEscalation(target)
+	}
+	t.escalation = false
+	grace := sessionGrace
+	t.deadline = time.Now().Add(grace)
+	if t.timer != nil {
+		t.timer.Reset(grace)
+	}
+	t.hb.notifyCleanup(t.hb.current() + int64(grace))
+	return nil
+}
+
+// processReadyExitReports consumes wait reports the waiter already produced
+// before the main loop handles a control event, so an available entry exit
+// event is applied before a handover admission decision.
+func (t *tracer) processReadyExitReports() error {
+	for {
+		select {
+		case s := <-t.reports:
+			if err := t.sessionReport(s, false); err != nil {
+				return err
+			}
+			continue
+		case err := <-t.done:
+			t.holdBufferedReports(err)
+		default:
+		}
+		if len(t.pending) == 0 {
+			return nil
+		}
+		s := t.pending[0]
+		t.pending = t.pending[1:]
+		// Reports moved to pending never passed through note: they are
+		// recorded now, so an entry exit or proxy settlement is not skipped.
+		if err := t.sessionReport(s, false); err != nil {
+			return err
+		}
+	}
+}
+
+// signalOthers sends the session wind-down SIGTERM to the processes that are
+// not protected registered proxy instances. Protection must not delay
+// terminating other jobs (M-3), so the signal is not deferred.
+func (t *tracer) signalOthers() {
+	t.signalSession(syscall.SIGTERM)
+}
+
+// signalSession sends sig to every session process except the supervisor
+// itself and still-live registered proxy instances protected until t0+28s.
+func (t *tracer) signalSession(sig syscall.Signal) {
+	if os.Getpid() != 1 {
+		return
+	}
+	protected := map[int]bool{}
+	if t.hb != nil {
+		protected = t.hb.protectedPIDs()
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 || pid == os.Getpid() || protected[pid] {
+			continue
+		}
+		_ = unix.Kill(pid, sig)
+	}
+}
+
+// terminateEntryOnFailure makes the supervisor responsible for ending the
+// entry as soon as a real handback failure is latched (M-3). When the entry
+// itself is the failed proxy it is left to finish its failure exit.
+func (t *tracer) terminateEntryOnFailure() {
+	if t.hb == nil || !t.hb.failureLatched() || t.entryKilled || t.entryExited || t.entry <= 1 {
+		return
+	}
+	if e := t.hb.failureProxyPID(); e == t.entry {
+		return
+	}
+	t.entryKilled = true
+	_ = unix.Kill(t.entry, unix.SIGKILL)
+}
+
+// windDownOnce sends the session's wind-down signal at most once.
+func (t *tracer) windDownOnce() {
+	if t.woundDown || t.windDown == nil {
+		return
+	}
+	t.woundDown = true
+	t.windDown()
 }
 
 // note records one wait report and reports whether it may still be dispatched.
@@ -630,7 +891,13 @@ func (t *tracer) note(s traceStop) (bool, error) {
 		if group > 0 && !t.groupAlive(group, s.pid) {
 			delete(t.decisions, group)
 		}
-
+		// The takeover snapshot belongs to one proxy: once it exits, the
+		// terminal's foreground is the entry's again (its handback hands it
+		// back), and a like-flagged raw mode is then the entry's own setting.
+		if s.pid == t.terminalBasePID {
+			t.terminalHolderExited = true
+			t.terminalBase, t.terminalBasePID, t.terminalBaseGroup = nil, 0, 0
+		}
 		t.server.Forget(s.pid)
 		if t.reverseGroups[s.pid] {
 			// A reverse command's exit is a result, not a session end. The
@@ -641,16 +908,23 @@ func (t *tracer) note(s traceStop) (bool, error) {
 			}
 			delete(t.reverseStatus, s.pid)
 		}
+		normal := s.status.Exited()
 		if s.pid == t.entry && !t.entryExited {
 			t.entryExited, t.code = true, exitCode(s.status)
-			// The supervisor owns the session's PID namespace, so this reaches
-			// exactly the processes the session started. Any other process
-			// would signal unrelated ones, which is why the wind-down is tied
-			// to that role.
-			if os.Getpid() == 1 {
-				_ = unix.Kill(-1, unix.SIGTERM)
+			if t.hb != nil {
+				// The entry's exit event and the admission decision share
+				// this serialization point: t0 is recorded first, admission
+				// closes, and the entry execution (if it was the proxy) is
+				// settled from the same event.
+				t.hb.entryExit(t.code, t.hb.current())
+				t.hb.exitEvent(s.pid, normal, t.code)
 			}
-			t.armDeadline()
+			t.armEntryDeadline()
+			t.windDownOnce()
+			t.terminateEntryOnFailure()
+		} else if t.hb != nil {
+			t.hb.exitEvent(s.pid, normal, exitCode(s.status))
+			t.terminateEntryOnFailure()
 		}
 		return true, nil
 	}
@@ -1465,9 +1739,21 @@ func (t *tracer) completeExec(pid, group int) error {
 			return fmt.Errorf("gateway cwd differs from the captured request")
 		}
 		// The original target/argv/environment/cwd are immutable controller
-		// data. Only this committed gateway PID can consume them.
+		// data. Only this committed gateway PID can consume them. The terminal
+		// mode is taken at this initiation, not at session start, so a mode the
+		// owner changed in between is the one the new job inherits; it never
+		// reaches the daemon, which receives the proxy's resolved mode instead.
+		if mode := t.terminalMode(pid); mode != nil {
+			decision.remote.Termios = pty.Encode(mode)
+		}
 		if err := t.server.Publish(pid, decision.remote); err != nil {
 			return err
+		}
+		// Register this proxy execution before the process is allowed to
+		// take over: a session-unique identifier bound to the live process
+		// instance, its exit event and an empty credential slot.
+		if t.hb != nil {
+			t.hb.register(pid)
 		}
 	}
 	if err := t.resume(pid, 0); err != nil {

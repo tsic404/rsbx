@@ -4,22 +4,20 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/unix"
 
 	"rsbx/internal/proto"
 	"rsbx/internal/pty"
@@ -35,36 +33,24 @@ func TestGatewayExitStatusHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code < 0 {
-		if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}); err != nil {
-			t.Fatal(err)
-		}
-		sig := syscall.Signal(-code)
-		if sig != syscall.SIGKILL {
-			runtime.LockOSThread()
-			// Exercise cleanup of a Go handler and an inherited blocked mask.
-			channel := make(chan os.Signal, 1)
-			signal.Notify(channel, sig)
-			mask := uint64(1) << uint(sig-1)
-			_, _, errno := unix.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_BLOCK,
-				uintptr(unsafe.Pointer(&mask)), 0, 8, 0, 0)
-			if errno != 0 {
-				t.Fatal(errno)
-			}
-		}
-	}
 	if err := exitGatewayStatus(code); err != nil {
-		t.Fatal(err)
+		fmt.Fprintln(os.Stderr, "rsbx-tramp:", err)
+		os.Exit(127)
 	}
 	t.Fatal("exitGatewayStatus returned without exiting")
 }
 
-func TestExitGatewayStatus__PreservesExitAndSignalStatus(t *testing.T) {
+// TestExitGatewayStatus__ExitsNormallyWithTheEntryStatus pins the interactive
+// session's exit convention (C-15:205, M-3:32): the proxy ends normally with
+// the entry's numeric state. A negative protocol status is the pipe-session
+// signal encoding and out of contract here; it is rejected explicitly and the
+// proxy still ends normally, never signaled.
+func TestExitGatewayStatus__ExitsNormallyWithTheEntryStatus(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, code := range []int{0, 37, 255, -int(syscall.SIGTERM), -int(syscall.SIGINT),
+	for _, code := range []int{0, 1, 23, 37, 42, 125, 255, -int(syscall.SIGTERM), -int(syscall.SIGINT),
 		-int(syscall.SIGKILL), -int(syscall.SIGQUIT), -64} {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -83,22 +69,33 @@ func TestExitGatewayStatus__PreservesExitAndSignalStatus(t *testing.T) {
 			if !ok {
 				t.Fatal("helper returned no Linux wait status")
 			}
+			if status.Signaled() {
+				t.Fatalf("status %d made the proxy die by signal %v: %s", code, status.Signal(), output)
+			}
+			if !status.Exited() {
+				t.Fatalf("status %d ended %v, want a normal exit", code, status)
+			}
 			if code >= 0 {
-				if !status.Exited() || status.ExitStatus() != code {
-					t.Fatalf("normal status %d became %v: %s", code, status, output)
+				if status.ExitStatus() != code {
+					t.Fatalf("normal status %d became %d: %s", code, status.ExitStatus(), output)
 				}
-			} else if !status.Signaled() || status.Signal() != syscall.Signal(-code) {
-				t.Fatalf("signal status %d became %v: %s", code, status, output)
+				return
+			}
+			if status.ExitStatus() != 127 {
+				t.Fatalf("negative status %d became exit %d, want the explicit failure 127", code, status.ExitStatus())
+			}
+			if !strings.Contains(string(output), "not a numeric exit state") {
+				t.Fatalf("negative status %d was not named as out of contract: %s", code, output)
 			}
 		})
 	}
 }
 
-func TestExitGatewayInvalidNegativeStatus__ReturnsError(t *testing.T) {
-	for _, code := range []int{-65, -2147483648, -int(syscall.SIGSTOP), -int(syscall.SIGCONT),
-		-int(syscall.SIGCHLD), -int(syscall.SIGWINCH)} {
+func TestExitGatewayNegativeStatus__ReturnsError(t *testing.T) {
+	for _, code := range []int{-1, -64, -65, -2147483648, -int(syscall.SIGTERM), -int(syscall.SIGINT),
+		-int(syscall.SIGSTOP), -int(syscall.SIGCONT), -int(syscall.SIGCHLD), -int(syscall.SIGWINCH)} {
 		if err := exitGatewayStatus(code); err == nil {
-			t.Fatalf("invalid negative status %d accepted", code)
+			t.Fatalf("negative status %d accepted as an interactive session status", code)
 		}
 	}
 }
@@ -122,7 +119,7 @@ func TestGatewayDevNullStdio__ClearsTerminalGeometryKeepsCapture(t *testing.T) {
 	}
 	defer device.Close()
 	req := ttyTestRequest()
-	if err := configureGatewayTTY(req, device, device); err != nil {
+	if _, err := configureGatewayTTY(req, device, device); err != nil {
 		t.Fatal(err)
 	}
 	want := ttyTestRequest()
@@ -145,14 +142,19 @@ func TestGatewayPTYStdio__AppliesRealSizeAndRejectsRedirectedStdout(t *testing.T
 	if err := pty.SetWinsize(slave, 41, 113); err != nil {
 		t.Fatal(err)
 	}
+	captured, err := pty.Capture(slave)
+	if err != nil {
+		t.Fatal(err)
+	}
 	req := ttyTestRequest()
-	if err := configureGatewayTTY(req, slave, slave); err != nil {
+	if _, err := configureGatewayTTY(req, slave, slave); err != nil {
 		t.Fatal(err)
 	}
 	want := ttyTestRequest()
 	want.TTY, want.Rows, want.Cols = true, 41, 113
+	want.Termios = pty.Encode(captured)
 	if !reflect.DeepEqual(req, want) {
-		t.Fatalf("TTY detection did not preserve capture and real size: %#v", req)
+		t.Fatalf("TTY detection did not preserve capture, mode and real size: %#v", req)
 	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -160,10 +162,10 @@ func TestGatewayPTYStdio__AppliesRealSizeAndRejectsRedirectedStdout(t *testing.T
 	}
 	defer reader.Close()
 	defer writer.Close()
-	if err := configureGatewayTTY(req, slave, writer); err != nil {
+	if _, err := configureGatewayTTY(req, slave, writer); err != nil {
 		t.Fatal(err)
 	}
-	if req.TTY || req.Rows != 0 || req.Cols != 0 {
+	if req.TTY || req.Rows != 0 || req.Cols != 0 || req.Termios != nil {
 		t.Fatal("redirected stdout was treated as a terminal")
 	}
 }
@@ -177,8 +179,18 @@ func TestGatewayMainSource__UsesCapturedRequestFixedBrokerAndInheritedStdio(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	var capturedRequest, fixedSession bool
+	var capturedRequest, fixedSession, rechecksOwnership, replaysInterrupt bool
 	ast.Inspect(file, func(node ast.Node) bool {
+		switch shape := node.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range shape.Lhs {
+				setHookFlag(lhs, &rechecksOwnership, &replaysInterrupt)
+			}
+			return true
+		case *ast.KeyValueExpr:
+			setHookFlag(shape, &rechecksOwnership, &replaysInterrupt)
+			return true
+		}
 		selector, ok := node.(*ast.SelectorExpr)
 		if ok {
 			if pkg, ok := selector.X.(*ast.Ident); ok && pkg.Name == "os" {
@@ -203,11 +215,15 @@ func TestGatewayMainSource__UsesCapturedRequestFixedBrokerAndInheritedStdio(t *t
 		if pkg.Name == "sandbox" && selector.Sel.Name == "ReadGatewayRequest" {
 			capturedRequest = len(call.Args) == 0
 		}
-		if pkg.Name != "rpc" || selector.Sel.Name != "RunSessionContext" {
+		if pkg.Name != "rpc" || selector.Sel.Name != "RunSessionContextBeforeRead" {
 			return true
 		}
-		if len(call.Args) != 6 {
-			t.Fatal("gateway session no longer has context, target, request and inherited stdio")
+		if len(call.Args) != 7 {
+			t.Fatal("gateway session no longer has context, target, request, inherited stdio and the terminal hooks")
+		}
+		hook, ok := call.Args[6].(*ast.Ident)
+		if !ok || hook.Name != "hooks" {
+			t.Fatal("gateway session does not pass the terminal hooks")
 		}
 		target, ok := call.Args[1].(*ast.CompositeLit)
 		if !ok || len(target.Elts) != 1 {
@@ -248,5 +264,35 @@ func TestGatewayMainSource__UsesCapturedRequestFixedBrokerAndInheritedStdio(t *t
 	})
 	if !capturedRequest || !fixedSession {
 		t.Fatal("gateway command lost its captured request or fixed broker session")
+	}
+	if !rechecksOwnership || !replaysInterrupt {
+		t.Fatal("gateway session does not re-check terminal ownership and replay the interrupt byte")
+	}
+}
+
+// setHookFlag records a terminal hook installed as either a field assignment
+// or a key in the hooks literal, so the source check does not depend on which
+// form the gateway uses.
+func setHookFlag(expr ast.Expr, rechecksOwnership, replaysInterrupt *bool) {
+	switch node := expr.(type) {
+	case *ast.SelectorExpr:
+		if name, ok := node.X.(*ast.Ident); !ok || name.Name != "hooks" {
+			return
+		}
+		switch node.Sel.Name {
+		case "BeforeWait":
+			*rechecksOwnership = true
+		case "Interrupt":
+			*replaysInterrupt = true
+		}
+	case *ast.KeyValueExpr:
+		if key, ok := node.Key.(*ast.Ident); ok {
+			switch key.Name {
+			case "BeforeWait":
+				*rechecksOwnership = true
+			case "Interrupt":
+				*replaysInterrupt = true
+			}
+		}
 	}
 }

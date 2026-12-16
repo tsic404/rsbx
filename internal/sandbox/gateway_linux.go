@@ -80,7 +80,7 @@ func (s *gatewayServer) Publish(pid int, req *proto.ExecReq) error {
 	}
 	// Bound byte strings and their vector length prefixes before encoding.
 	// The final encoded-size check includes the protocol's fixed fields.
-	size := len(req.Target) + len(req.Dir) + len(req.Session)
+	size := len(req.Target) + len(req.Dir) + len(req.Session) + len(req.Termios)
 	if size > maxGatewayRequestSize {
 		return fmt.Errorf("gateway request exceeds %d bytes", maxGatewayRequestSize)
 	}
@@ -113,6 +113,16 @@ func (s *gatewayServer) Forget(pid int) {
 	s.mu.Lock()
 	delete(s.requests, pid)
 	s.mu.Unlock()
+}
+
+// consumedRequest reports whether pid fetched its captured request and is
+// still alive in the session: that process alone is its proxy. The report
+// socket accepts a handback failure only from it.
+func (s *gatewayServer) consumedRequest(pid int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	body, exists := s.requests[pid]
+	return exists && body == nil
 }
 
 func (s *gatewayServer) accept() {

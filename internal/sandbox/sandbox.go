@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -95,6 +96,16 @@ type Plan struct {
 	// Reverse is the live reverse-exec channel, once Run opened one. It is
 	// exported so the caller can tell the agent where its stubs must dial.
 	Reverse *rpc.ReverseChannel
+	// entryHeldTerminal records that this launch handed the caller's terminal
+	// to its entry. A cancel that then ends the session is not a cancelled
+	// start: the queue is the entry's, and the launcher's own retake of the
+	// foreground before it reports the result must not be read as one.
+	entryHeldTerminal atomic.Bool
+	// handbackFinalDecided records that the final handback result (failure,
+	// timeout, or a missing frame) already fixed the client's terminal
+	// outcome; a concurrent cancel must neither override it nor do a terminal
+	// ioctl.
+	handbackFinalDecided atomic.Bool
 	// reverseToken is this session's capability for local execution. It is
 	// generated per session and handed only to the supervisor's sealed spec.
 	reverseToken string
@@ -393,7 +404,6 @@ func splitCommand(s string) []string {
 	return out
 }
 
-// Layout builds the FUSE layout.
 func (p *Plan) Layout() *fusefs.Layout {
 	roots := p.Local.Roots()
 	hostDirs := map[string]bool{}

@@ -5,10 +5,13 @@ package sandbox
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -752,5 +755,218 @@ func TestCompleteExec__RejectsMismatchedEnvironmentAndScriptRequest(t *testing.T
 	})
 	if err := script.completeExec(group, group); err == nil || !strings.Contains(err.Error(), "kernel interpreter argv differs") {
 		t.Fatalf("a different kernel interpreter argv was accepted: %v", err)
+	}
+}
+
+// TestTracer__EntryExitArmsTheEscalationDeadline pins the entry-exit
+// cleanup schedule: the session wind-down signal runs at once (its production
+// implementation spares protected proxies), and the only escalation point is
+// the exact t0+28s deadline from the shared monotonic clock, never the
+// ordinary session grace.
+func TestTracer__EntryExitArmsTheEscalationDeadline(t *testing.T) {
+	clk := &testClock{ns: int64(1000 * time.Second)}
+	c := newHandbackCoordinator(clk.now, -1)
+	c.foregroundFn = func(int) bool { return true }
+	c.register(201)
+	winds := 0
+	tr := &tracer{
+		entry: 200, hb: c, hbEvents: make(chan handbackEvent),
+		server: &gatewayServer{},
+		tasks:  map[int]*traceTask{}, permits: map[int]scriptPermit{},
+		decisions: map[int]execDecision{},
+		windDown:  func() { winds++ },
+	}
+	defer func() {
+		if tr.timer != nil {
+			tr.timer.Stop()
+		}
+	}()
+	if _, err := tr.note(traceStop{pid: 200, status: covBExited(23)}); err != nil {
+		t.Fatal(err)
+	}
+	if winds != 1 {
+		t.Fatalf("entry exit produced %d wind-downs, want 1 immediate (others must not be delayed)", winds)
+	}
+	if !tr.escalation {
+		t.Fatal("entry exit did not arm the t0+28s escalation")
+	}
+	if remain := time.Until(tr.deadline); remain < 27*time.Second || remain > 29*time.Second {
+		t.Fatalf("escalation deadline in %v, want t0+28s", remain)
+	}
+	if !c.hasT0 || c.t0 != clk.ns || c.entryStatus != 23 {
+		t.Fatalf("entry exit not recorded at t0: %+v (%d)", c, c.t0)
+	}
+	// The proxy's own exit settles it; a later descendant exit does not
+	// repeat the wind-down.
+	if _, err := tr.note(traceStop{pid: 201, status: covBExited(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.note(traceStop{pid: 202, status: covBExited(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if winds != 1 {
+		t.Fatalf("later exits repeated the wind-down: %d", winds)
+	}
+}
+
+// TestTracer__EscalationConsumesReadyExitsFirst pins the t0+28s escalation
+// order: exit events already available are applied before the escalation
+// decision; only still-live registered proxy instances are SIGKILLed, and a
+// taken-over unsettled target registers the wind-down timeout.
+func TestTracer__EscalationConsumesReadyExitsFirst(t *testing.T) {
+	t.Run("ready-exit-wins", func(t *testing.T) {
+		clk := &testClock{ns: int64(1000 * time.Second)}
+		c := newHandbackCoordinator(clk.now, -1)
+		c.openPidfd = fakePidfdOpen
+		c.foregroundFn = func(int) bool { return true }
+		e := c.register(300)
+		c.handleEvent(handbackEvent{kind: handbackConnect, pid: 300, conn: &fakePeer{}})
+		peer := c.regs[300].conn.(*fakePeer)
+		c.handleEvent(handbackEvent{kind: handbackMessage, pid: 300, conn: peer, msg: frameTakeover, payload: handbackIDPayload(e.id)})
+		c.entryExit(23, clk.ns)
+		tr := &tracer{
+			entry: 200, hb: c, hbEvents: make(chan handbackEvent), server: &gatewayServer{},
+			tasks: map[int]*traceTask{}, permits: map[int]scriptPermit{}, decisions: map[int]execDecision{},
+			reports: make(chan traceStop, 4), done: make(chan error, 1),
+			signals: make(chan os.Signal, 1), waitDone: make(chan struct{}),
+		}
+		tr.reports <- traceStop{pid: 300, status: covBExited(0)}
+		if err := tr.escalateProxies(); err != nil {
+			t.Fatal(err)
+		}
+		if c.timeout {
+			t.Fatal("timeout registered although the proxy's ready exit was consumed first")
+		}
+		if len(c.regs) != 0 {
+			t.Fatal("the ready exit did not settle the registration")
+		}
+		final, _ := c.finalOutcome(23)
+		if final.category != handbackCategoryNormal || final.status != 23 {
+			t.Fatalf("final = %+v, want ordinary 23", final)
+		}
+	})
+	t.Run("live-proxy-killed-and-timeout-registered", func(t *testing.T) {
+		entry := exec.Command("/bin/sleep", "30")
+		if err := entry.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = entry.Process.Kill()
+			_, _ = entry.Process.Wait()
+		}()
+		clk := &testClock{ns: int64(1000 * time.Second)}
+		c := newHandbackCoordinator(clk.now, -1)
+		c.foregroundFn = func(int) bool { return true }
+		e := c.register(entry.Process.Pid)
+		peer := &fakePeer{}
+		c.handleEvent(handbackEvent{kind: handbackConnect, pid: entry.Process.Pid, conn: peer})
+		c.handleEvent(handbackEvent{kind: handbackMessage, pid: entry.Process.Pid, conn: peer, msg: frameTakeover, payload: handbackIDPayload(e.id)})
+		c.entryExit(23, clk.ns)
+		tr := &tracer{
+			entry: 200, hb: c, hbEvents: make(chan handbackEvent), server: &gatewayServer{},
+			tasks: map[int]*traceTask{}, permits: map[int]scriptPermit{}, decisions: map[int]execDecision{},
+			reports: make(chan traceStop, 4), done: make(chan error, 1),
+			signals: make(chan os.Signal, 1), waitDone: make(chan struct{}),
+		}
+		if err := tr.escalateProxies(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- entry.Wait() }()
+		select {
+		case err := <-done:
+			ws, _ := entry.ProcessState.Sys().(syscall.WaitStatus)
+			if err == nil || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+				t.Fatalf("escalation did not SIGKILL the live proxy: %v %v", err, ws)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("escalation did not kill the live registered proxy")
+		}
+		if !c.timeout {
+			t.Fatal("escalation of a taken-over unsettled proxy did not register the wind-down timeout")
+		}
+		final, decided := c.finalOutcome(23)
+		if !decided || final.category != handbackCategoryTimeout || final.status != 125 {
+			t.Fatalf("final = (%+v, %v), want timeout 125", final, decided)
+		}
+	})
+}
+
+// TestTracer__WindDownIsImmediateAndOnce confirms the entry's exit runs the
+// wind-down once and a descendant's exit never repeats it.
+func TestTracer__WindDownIsImmediateAndOnce(t *testing.T) {
+	winds := 0
+	tr := &tracer{
+		entry: 200, server: &gatewayServer{},
+		tasks: map[int]*traceTask{}, permits: map[int]scriptPermit{}, decisions: map[int]execDecision{},
+		windDown: func() { winds++ },
+	}
+	if _, err := tr.note(traceStop{pid: 200, status: covBExited(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if winds != 1 {
+		t.Fatalf("entry exit produced %d wind-downs, want 1", winds)
+	}
+	if _, err := tr.note(traceStop{pid: 201, status: covBExited(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if winds != 1 {
+		t.Fatalf("a descendant exit repeated the wind-down: %d", winds)
+	}
+}
+
+// TestTracer__PendingReadyExitIsRecordedThroughProcessReady runs the
+// production ready-exit path: reports moved to pending never passed note, so
+// they must be recorded there instead of being skipped as already recorded.
+func TestTracer__PendingReadyExitIsRecordedThroughProcessReady(t *testing.T) {
+	c := newHandbackCoordinator(nil, -1)
+	tr := &tracer{
+		entry: 200, hb: c, hbEvents: make(chan handbackEvent, 4), server: &gatewayServer{},
+		tasks: map[int]*traceTask{200: {pid: 200, group: 200}}, permits: map[int]scriptPermit{}, decisions: map[int]execDecision{},
+		windDown: func() {}, reports: make(chan traceStop, 4), done: make(chan error, 1),
+		signals: make(chan os.Signal, 1), waitDone: make(chan struct{}),
+	}
+	defer func() {
+		if tr.timer != nil {
+			tr.timer.Stop()
+		}
+	}()
+	tr.pending = []traceStop{{pid: 200, status: covBExited(23)}}
+	if err := tr.processReadyExitReports(); err != nil {
+		t.Fatal(err)
+	}
+	if !tr.entryExited || tr.code != 23 {
+		t.Fatalf("pending entry exit = (exited %v, code %d), want true 23", tr.entryExited, tr.code)
+	}
+	if !c.hasT0 || c.entryStatus != 23 {
+		t.Fatalf("pending ready exit did not record t0 (hasT0=%v status=%d)", c.hasT0, c.entryStatus)
+	}
+}
+
+// TestTracer__OrdinaryDeadlineIsReplacedByEntryEscalation pins that a grace
+// timer already armed by a terminating signal cannot block the t0+28s
+// escalation for protected proxy instances.
+func TestTracer__OrdinaryDeadlineIsReplacedByEntryEscalation(t *testing.T) {
+	c := newHandbackCoordinator(nil, -1)
+	c.entryExit(23, HandbackMonoNow())
+	tr := &tracer{
+		hb: c, server: &gatewayServer{},
+		tasks: map[int]*traceTask{}, permits: map[int]scriptPermit{}, decisions: map[int]execDecision{},
+	}
+	defer func() {
+		if tr.timer != nil {
+			tr.timer.Stop()
+		}
+	}()
+	tr.armDeadline()
+	if tr.escalation || tr.deadline.IsZero() {
+		t.Fatal("ordinary signal deadline was not armed as the ordinary timer")
+	}
+	tr.armEntryDeadline()
+	if !tr.escalation {
+		t.Fatal("ordinary grace timer blocked the t0+28s escalation")
+	}
+	if remain := time.Until(tr.deadline); remain < 27*time.Second || remain > 29*time.Second {
+		t.Fatalf("escalation deadline in %v, want t0+28s", remain)
 	}
 }

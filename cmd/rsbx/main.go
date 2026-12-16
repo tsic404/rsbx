@@ -154,7 +154,7 @@ func runCLI() (code int) {
 		if err := remote.Close(); err != nil {
 			_ = report(fmt.Errorf("close session connection: %w", err))
 		}
-		return interruptedCode(ctx)
+		return interruptedExit(plan, ctx)
 	}
 	// The workspace is established in the daemon's tree before the mount and
 	// before any process starts: its initial material travels through the
@@ -165,7 +165,7 @@ func runCLI() (code int) {
 			// Cancellation owns this outcome; the phase already released the
 			// connection, so a daemon that stopped answering cannot hold the
 			// start open.
-			return interruptedCode(ctx)
+			return interruptedExit(plan, ctx)
 		}
 		return report(err)
 	}
@@ -177,14 +177,14 @@ func runCLI() (code int) {
 			if err != ctx.Err() {
 				_ = report(fmt.Errorf("start session filesystem: %w", err))
 			}
-			return interruptedCode(ctx)
+			return interruptedExit(plan, ctx)
 		}
 		return report(err)
 	}
 	if *serve {
 		select {
 		case <-ctx.Done():
-			return interruptedCode(ctx)
+			return interruptedExit(plan, ctx)
 		case <-plan.FilesystemDone():
 			return report(fmt.Errorf("filesystem worker exited during the session"))
 		}
@@ -198,18 +198,36 @@ func runCLI() (code int) {
 		err  error
 	}
 	finished := make(chan result, 1)
+	// cancelled records a cancel seen before the launcher reported its result:
+	// the input decision then waits for the launcher, which alone knows whether
+	// the entry had taken the terminal and whether a final handback result
+	// already fixed the outcome.
+	cancelled := false
 	go func() {
 		code, err := plan.Run(ctx, argv)
 		finished <- result{code, err}
 	}()
 	select {
 	case r := <-finished:
+		if plan.HandbackFinalDecided() {
+			return r.code
+		}
 		if r.err != nil {
+			// The launcher can return because the session was cancelled, not
+			// because it failed. Cancellation owns that outcome whichever
+			// branch of this select observes it first, so an establishment
+			// interrupt always ends in 130 and never as a plain failure.
+			if ctx.Err() != nil {
+				return interruptedExit(plan, ctx)
+			}
 			return report(r.err)
 		}
 		return r.code
 	case <-ctx.Done():
+		// The discard waits for the launcher: only it knows whether the entry
+		// had already taken the terminal when this cancel arrived.
 		code = interruptedCode(ctx)
+		cancelled = true
 	case <-plan.FilesystemDone():
 		cancel(fmt.Errorf("filesystem worker exited during the session"))
 		code = report(context.Cause(ctx))
@@ -220,6 +238,14 @@ func runCLI() (code int) {
 	// Close, which owns the same connection and the same worker.
 	_ = plan.Remote.Close()
 	_ = plan.StopFilesystem()
+	if cancelled {
+		// A cancel that raced a failure or timeout keeps the final 125 and
+		// completes the launcher's C-17 cleanup before the client exits; only
+		// an ordinary cancelled start discards its input (M-3:73).
+		return plan.ResolveCancelledLaunch(func() int {
+			return (<-finished).code
+		}, code)
+	}
 	select {
 	case <-finished:
 	case <-time.After(8 * time.Second):
@@ -242,6 +268,16 @@ func interruptedCode(ctx context.Context) int {
 		return 128 + int(sig.signal)
 	}
 	return 1
+}
+
+// interruptedExit is the controller's terminal-aware cancel outcome. Input
+// typed before the entry took the terminal belongs to the cancelled start and
+// must not reach this entry or a session started later. The launcher has
+// already recorded whether the entry held it: a launcher that merely took the
+// foreground back before reporting is not a cancelled start.
+func interruptedExit(plan *sandbox.Plan, ctx context.Context) int {
+	plan.DiscardStartInput()
+	return interruptedCode(ctx)
 }
 
 func report(err error) int {
