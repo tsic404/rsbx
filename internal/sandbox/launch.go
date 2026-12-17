@@ -9,6 +9,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,15 +25,26 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"rsbx/internal/pty"
 )
 
 const (
-	launchFlag   = "-rsbx-launch-fd"
-	maxSpecSize  = 16 << 20
-	specFD       = 3
-	rootFD       = 4
-	assetDirFD   = 5
-	sessionGrace = 2 * time.Second
+	launchFlag  = "-rsbx-launch-fd"
+	maxSpecSize = 16 << 20
+	specFD      = 3
+	rootFD      = 4
+	assetDirFD  = 5
+	// sessionGrace is the ordinary wind-down fallback after a terminating
+	// signal (or after the entered t0+28s escalation for stragglers that are
+	// not registered proxies). The entry-exit cleanup of a terminal session
+	// follows the M-3 monotonic schedule instead, never this grace.
+	sessionGrace = 12 * time.Second
+	// handbackCancelSettleMargin keeps the outer cancel SIGKILL strictly
+	// after the supervisor's own cleanup grace endpoint: the supervisor
+	// may use the whole sessionGrace after t0+28s to signal stragglers,
+	// reap them and deliver the final-result frame.
+	handbackCancelSettleMargin = 500 * time.Millisecond
 )
 
 // launchSpec is everything the launcher needs. It carries paths and exact
@@ -79,6 +91,20 @@ type launchSpec struct {
 	// local commands and turn the allowlist into a general exec service.
 	ReverseToken string   `json:"reverse_token"`
 	ReverseAllow []string `json:"reverse_allow"`
+
+	// MarkerFD is the write end of the client's handback-result pipe. A
+	// latched handover failure writes one byte before this supervisor exits:
+	// the exit status alone cannot tell that failure from an entry that
+	// exited at the same code by itself.
+	MarkerFD int `json:"marker_fd"`
+
+	// T0FD is the write end of the client's handback clock pipe. The
+	// supervisor writes two 8-byte little-endian shared-monotonic records:
+	// first t0 when the entry exit is consumed, then the endpoint of its
+	// cleanup grace when escalation has finished and cleanup starts. The
+	// client's outer cancel escalation waits for the actual cleanup endpoint
+	// (or the t0+28s fallback) before it can kill PID 1.
+	T0FD int `json:"t0_fd"`
 
 	// Session names this sandbox session to the daemon. Every command routed to
 	// the daemon carries it, so the daemon can announce that command to the
@@ -176,20 +202,68 @@ func runLauncher(fd int) {
 	if err != nil {
 		fail(err)
 	}
-	// The socket's dentry must not be removable or replaceable by a sandbox
+	var hb *handbackRuntime
+	if spec.ManageTTY {
+		hb = newHandbackRuntime(spec.TerminalFD)
+		if spec.T0FD > 2 {
+			t0File := os.NewFile(uintptr(spec.T0FD), "handback-clock")
+			hb.coord.t0Notify = func(at int64) {
+				_ = writeLaunchClockEvent(t0File, at)
+			}
+			hb.coord.cleanupNotify = func(end int64) {
+				_ = writeLaunchClockEvent(t0File, end)
+			}
+			hb.coord.cleanupStartedNotify = func() {
+				_ = writeLaunchClockEvent(t0File, launchClockCleanupStarted)
+			}
+		}
+	}
+	// The sockets' dentries must not be removable or replaceable by a sandbox
 	// process. devpts is a separate mount and remains usable for private
-	// PTYs.
+	// PTYs. The handback control socket is created before the entry starts so
+	// every registered proxy finds it; protectDevMount then pins it.
+	if hb != nil {
+		if err := hb.start(); err != nil {
+			gateway.Close()
+			fail(fmt.Errorf("serve handback control: %w", err))
+		}
+	}
 	if err := protectDevMount("/dev"); err != nil {
+		if hb != nil {
+			hb.close()
+		}
 		gateway.Close()
 		fail(fmt.Errorf("protect gateway socket: %w", err))
 	}
-	code, err := runTraced(spec, gateway)
+	code, err := runTraced(spec, gateway, hb)
+	if hb != nil {
+		hb.close()
+	}
 	gateway.Close()
+	code, err = launchOutcome(spec, hb, code, err)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rsbx: launch:", err)
 		code = 126
 	}
 	os.Exit(code)
+}
+
+// launchOutcome folds the supervisor's run result into the client-visible
+// status: a latched handover failure writes the marker the client reads and
+// freezes the status at 125. The marker write and the status are one decision,
+// so the client cannot see one without the other; an entry that exits at the
+// same code by itself never latches and still takes the terminal back.
+func launchOutcome(spec *launchSpec, hb *handbackRuntime, code int, err error) (int, error) {
+	if hb == nil {
+		writeHandbackFinal(spec.MarkerFD, handbackFinal{category: handbackCategoryNormal, status: code})
+		return code, err
+	}
+	final, decided := hb.coord.finalOutcome(code)
+	writeHandbackFinal(spec.MarkerFD, final)
+	if decided {
+		return final.status, nil
+	}
+	return code, err
 }
 
 // pinnedRoot returns the inherited O_PATH descriptor naming the FUSE root.
@@ -923,6 +997,19 @@ func (p *Plan) launch(ctx context.Context, spec *launchSpec) (code int, err erro
 			break
 		}
 	}
+	markerR, markerW, err := launchMarker(spec, p.reverseFile)
+	if err != nil {
+		return 127, err
+	}
+	defer markerR.Close()
+	t0R, t0W, err := os.Pipe()
+	if err != nil {
+		markerW.Close()
+		return 127, err
+	}
+	spec.T0FD = spec.MarkerFD + 1
+	defer t0R.Close()
+	defer t0W.Close()
 	data, err := json.Marshal(spec)
 	if err != nil {
 		return 127, err
@@ -946,55 +1033,22 @@ func (p *Plan) launch(ctx context.Context, spec *launchSpec) (code int, err erro
 		cmd.ExtraFiles = append(cmd.ExtraFiles, p.reverseFile)
 		defer p.reverseFile.Close()
 	}
+	cmd.ExtraFiles = append(cmd.ExtraFiles, markerW, t0W)
 	cmd.SysProcAttr = launchAttrs(spec)
 	if err := cmd.Start(); err != nil {
+		markerW.Close()
+		t0W.Close()
 		return 127, fmt.Errorf("start sandbox PID 1: %w", err)
 	}
-	if ttyFD >= 0 {
-		defer func() {
-			if restoreErr := setTerminalGroup(ttyFD, oldGroup); restoreErr != nil {
-				err = errors.Join(err, fmt.Errorf("restore controlling terminal: %w", restoreErr))
-			}
-		}()
-	}
+	markerW.Close()
+	t0W.Close()
 	sigc := make(chan os.Signal, 16)
 	signal.Notify(sigc, forwardedSignals...)
 	done, forwarded := make(chan struct{}), make(chan struct{})
+	t0Ch := startLaunchT0Reader(t0R)
 	go func() {
 		defer close(forwarded)
-		var timer *time.Timer
-		var kill <-chan time.Time
-		cancel := ctx.Done()
-		defer func() {
-			if timer != nil {
-				timer.Stop()
-			}
-		}()
-		terminate := func(sig os.Signal) {
-			_ = cmd.Process.Signal(sig)
-			if timer == nil {
-				timer = time.NewTimer(sessionGrace + 500*time.Millisecond)
-				kill = timer.C
-			}
-		}
-		for {
-			select {
-			case <-done:
-				return
-			case <-cancel:
-				cancel = nil
-				terminate(syscall.SIGTERM)
-			case sig := <-sigc:
-				if terminatingSignal(sig) {
-					terminate(sig)
-				} else {
-					_ = cmd.Process.Signal(sig)
-				}
-			case <-kill:
-				kill = nil
-				_ = cmd.Process.Kill()
-			}
-		}
+		forwardLaunchSignals(ctx.Done(), cmd.Process, sigc, t0Ch, done, nil, nil)
 	}()
 	err = cmd.Wait()
 	signal.Stop(sigc)
@@ -1006,13 +1060,111 @@ func (p *Plan) launch(ctx context.Context, spec *launchSpec) (code int, err erro
 			code = exitCode(unix.WaitStatus(status))
 		}
 	}
+	_, exitFailed := err.(*exec.ExitError)
+	if ttyFD >= 0 {
+		finalCode, finalErr := p.finishLaunch(ttyFD, oldGroup, code, markerR, os.Stderr)
+		if finalErr != nil {
+			err = errors.Join(err, finalErr)
+		}
+		code = finalCode
+	}
 	if ctx.Err() != nil {
 		return code, ctx.Err()
 	}
-	if _, ok := err.(*exec.ExitError); ok {
+	if exitFailed {
 		return code, nil
 	}
 	return code, err
+}
+
+// finishLaunch is the client's consumption of the supervisor's final result
+// (M-3). Only a normal result restores the caller's terminal and returns the
+// session's numeric status. A real handback failure and a proxy wind-down
+// timeout present their diagnostic exactly once, do no terminal ioctl and end
+// the client at the frozen status. A complete proxy diagnostic is presented
+// as received; otherwise the client supplements the fixed failure line once.
+// A missing frame leaves the terminal untouched and falls back to the raw
+// launcher code only so a supervisor that died before deciding does not
+// fabricate a result or reset the terminal.
+func (p *Plan) finishLaunch(ttyFD, oldGroup, fallback int, marker *os.File, stderr io.Writer) (int, error) {
+	final, ok := readHandbackFinal(marker)
+	if !ok {
+		p.handbackFinalDecided.Store(true)
+		return fallback, nil
+	}
+	switch final.category {
+	case handbackCategoryFailed:
+		p.handbackFinalDecided.Store(true)
+		if final.proxyDiagnostic && final.diagText != "" {
+			fmt.Fprint(stderr, final.diagText)
+		} else {
+			fmt.Fprint(stderr, HandbackFailedDiagnostic)
+		}
+		return handbackFailureStatus, nil
+	case handbackCategoryTimeout:
+		p.handbackFinalDecided.Store(true)
+		fmt.Fprint(stderr, HandbackTimeoutDiagnostic)
+		return handbackFailureStatus, nil
+	case handbackCategoryNormal:
+		return final.status, p.restoreLaunchTerminal(ttyFD, oldGroup)
+	}
+	p.handbackFinalDecided.Store(true)
+	return fallback, nil
+}
+
+// HandbackFinalDecided reports that the client's terminal outcome was already
+// fixed by the supervisor's final result (or its absence), so a concurrent
+// cancel must not override it or issue a terminal ioctl.
+func (p *Plan) HandbackFinalDecided() bool {
+	return p.handbackFinalDecided.Load()
+}
+
+// ResolveCancelledLaunch joins a cancelled launch with the launcher's final
+// code. When the supervisor already fixed the terminal outcome (real failure,
+// timeout or missing final frame), the final code is kept and no start-input
+// discard runs, so a failover keeps its 125 and no terminal ioctl happens
+// after failure; otherwise an ordinary cancelled start discards only the
+// input it still owned.
+func (p *Plan) ResolveCancelledLaunch(launcherCode func() int, cancelCode int) int {
+	code := launcherCode()
+	if p.handbackFinalDecided.Load() {
+		return code
+	}
+	p.DiscardStartInput()
+	return cancelCode
+}
+
+// restoreLaunchTerminal gives the caller's terminal back after a normal
+// session. Once the entry has taken the terminal its group is the foreground,
+// and nothing else moves it before this restore: reading it here is the last
+// moment that fact still holds, and afterwards the caller's own group looks
+// like the owner again. Failure and timeout never call this.
+func (p *Plan) restoreLaunchTerminal(ttyFD, oldGroup int) error {
+	if group, groupErr := unix.IoctlGetInt(ttyFD, unix.TIOCGPGRP); groupErr == nil && group != oldGroup {
+		p.entryHeldTerminal.Store(true)
+	}
+	if err := pty.SetForegroundGroup(ttyFD, oldGroup); err != nil {
+		return fmt.Errorf("restore controlling terminal: %w", err)
+	}
+	return nil
+}
+
+// launchMarker wires the handback-result pipe into the spec and returns its
+// descriptors. The marker is the last inherited descriptor, so its child-side
+// number follows the three fixed ones and an optional reverse listener: the
+// supervisor writes it only when it latched a handover failure, and the exit
+// status cannot tell that from an entry that exited at the same code.
+func launchMarker(spec *launchSpec, reverseFile *os.File) (readEnd, writeEnd *os.File, err error) {
+	preceding := 3 // sealed spec, pinned root, asset directory
+	if reverseFile != nil {
+		preceding++
+	}
+	readEnd, writeEnd, err = os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	spec.MarkerFD = specFD + preceding
+	return readEnd, writeEnd, nil
 }
 
 var forwardedSignals = []os.Signal{
@@ -1024,4 +1176,214 @@ var forwardedSignals = []os.Signal{
 func terminatingSignal(sig os.Signal) bool {
 	return sig == syscall.SIGTERM || sig == syscall.SIGINT ||
 		sig == syscall.SIGQUIT || sig == syscall.SIGHUP
+}
+
+// handbackCancelKillDelay returns how long after a cancel or terminating
+// signal the outer launcher may still SIGKILL its supervisor. Once t0 is
+// known, the fallback covers t0+28s plus the full cleanup grace and a settle
+// margin; when the supervisor has reported its actual cleanup-grace endpoint
+// (cleanupEndNs > 0), the outer deadline follows that endpoint plus the settle
+// margin so delayed escalation cannot make it coincide with or precede the
+// supervisor's own cleanup. Without t0 the ordinary 12.5s fallback applies.
+func handbackCancelKillDelay(hasT0 bool, t0Ns, cleanupEndNs, nowNs int64) time.Duration {
+	base := sessionGrace + handbackCancelSettleMargin
+	if !hasT0 {
+		return base
+	}
+	end := t0Ns + handbackEscalationNs + int64(sessionGrace)
+	if cleanupEndNs > end {
+		end = cleanupEndNs
+	}
+	remain := time.Duration(end + int64(handbackCancelSettleMargin) - nowNs)
+	if remain < base {
+		return base
+	}
+	return remain
+}
+
+type launchKillTimer interface {
+	Channel() <-chan time.Time
+	Stop() bool
+	Reset(time.Duration) bool
+}
+
+type launchTimerFactory func(time.Duration) launchKillTimer
+
+type realLaunchTimer struct {
+	timer *time.Timer
+}
+
+func (r *realLaunchTimer) Channel() <-chan time.Time { return r.timer.C }
+
+func (r *realLaunchTimer) Stop() bool { return r.timer.Stop() }
+
+func (r *realLaunchTimer) Reset(d time.Duration) bool {
+	if !r.timer.Stop() {
+		select {
+		case <-r.timer.C:
+		default:
+		}
+	}
+	return r.timer.Reset(d)
+}
+
+func newRealLaunchTimer(d time.Duration) launchKillTimer {
+	return &realLaunchTimer{timer: time.NewTimer(d)}
+}
+
+// launchClockCleanupStarted is the sentinel clock record the supervisor
+// writes when it issues the final straggler cleanup signal. At that point PID 1
+// owns reaping the last exit events and writing the terminal frame; the outer
+// SIGKILL fallback must stop so a late exit cannot destroy a decided terminal.
+const launchClockCleanupStarted int64 = -1
+
+// writeLaunchClockEvent writes one 8-byte little-endian monotonic clock record
+// on the handback clock pipe.
+func writeLaunchClockEvent(w io.Writer, at int64) error {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(at))
+	_, err := w.Write(b[:])
+	return err
+}
+
+// startLaunchT0Reader decodes the supervisor's clock records (t0, the
+// cleanup-grace endpoint, then the final-cleanup-started sentinel) from the
+// client-side pipe into a stream channel.
+func startLaunchT0Reader(r *os.File) <-chan int64 {
+	ch := make(chan int64, 4)
+	go func() {
+		defer close(ch)
+		var b [8]byte
+		for {
+			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return
+			}
+			ch <- int64(binary.LittleEndian.Uint64(b[:]))
+		}
+	}()
+	return ch
+}
+
+// forwardLaunchSignals is the production launcher's outer supervisor watcher:
+// it forwards signals and cancellation to PID 1 and escalates to SIGKILL only
+// after the handback cleanup budget that applies to the session. Once the
+// supervisor reports t0, the fallback covers t0+28s plus the full cleanup
+// grace and a settle margin; when it reports the actual cleanup-grace endpoint
+// after delayed escalation, the fallback follows that endpoint plus the settle
+// margin. Once it reports that the final straggler cleanup signal was issued,
+// PID 1 is reaping the remaining exits and writing the terminal frame, so the
+// outer SIGKILL fallback is disarmed rather than cutting off a decided result.
+func forwardLaunchSignals(cancelDone <-chan struct{}, proc *os.Process, sigc <-chan os.Signal, t0Ch <-chan int64, done <-chan struct{}, newTimer launchTimerFactory, nowFn func() int64) {
+	if newTimer == nil {
+		newTimer = newRealLaunchTimer
+	}
+	if nowFn == nil {
+		nowFn = HandbackMonoNow
+	}
+	var timer launchKillTimer
+	var kill <-chan time.Time
+	var killAt int64
+	var t0Known, cleanupStarted bool
+	var t0Ns, cleanupEndNs int64
+	t0Events := t0Ch
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	terminate := func(sig os.Signal) {
+		_ = proc.Signal(sig)
+		if cleanupStarted {
+			return
+		}
+		if timer == nil {
+			now := nowFn()
+			delay := handbackCancelKillDelay(t0Known, t0Ns, cleanupEndNs, now)
+			killAt = now + int64(delay)
+			timer = newTimer(delay)
+			kill = timer.Channel()
+		}
+	}
+	adoptClock := func(ns int64) {
+		if ns == launchClockCleanupStarted {
+			cleanupStarted = true
+			if timer != nil {
+				timer.Stop()
+				timer = nil
+			}
+			kill = nil
+			return
+		}
+		if !t0Known {
+			t0Known = true
+			t0Ns = ns
+		} else {
+			cleanupEndNs = ns
+		}
+		if timer != nil {
+			now := nowFn()
+			delay := handbackCancelKillDelay(t0Known, t0Ns, cleanupEndNs, now)
+			if newAt := now + int64(delay); newAt > killAt {
+				timer.Reset(delay)
+				kill = timer.Channel()
+				killAt = newAt
+			}
+		}
+	}
+	for {
+		// Entry exit and its cleanup endpoint own the budget: consume ready
+		// clock records before the timer select so a simultaneously ready old
+		// cancel timer cannot kill PID 1 and discard the extension.
+		if t0Events != nil {
+			select {
+			case ns, ok := <-t0Events:
+				if !ok {
+					t0Events = nil
+					continue
+				}
+				adoptClock(ns)
+				continue
+			default:
+			}
+		}
+		select {
+		case <-done:
+			return
+		case <-cancelDone:
+			cancelDone = nil
+			terminate(syscall.SIGTERM)
+		case sig := <-sigc:
+			if terminatingSignal(sig) {
+				terminate(sig)
+			} else {
+				_ = proc.Signal(sig)
+			}
+		case ns, ok := <-t0Events:
+			if !ok {
+				t0Events = nil
+				continue
+			}
+			adoptClock(ns)
+		case <-kill:
+			kill = nil
+			// Re-check ready clock records before killing: an old timer must
+			// still yield to t0, its cleanup endpoint or the final-cleanup
+			// sentinel.
+			if t0Events != nil {
+				select {
+				case ns, ok := <-t0Events:
+					if ok {
+						adoptClock(ns)
+						continue
+					}
+					t0Events = nil
+				default:
+				}
+			}
+			if cleanupStarted {
+				continue
+			}
+			_ = proc.Kill()
+		}
+	}
 }

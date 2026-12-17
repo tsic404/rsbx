@@ -73,8 +73,28 @@ func TestDecodeExecReqUnsupportedVersion__Rejected(t *testing.T) {
 	if _, err := DecodeExecReq(nil); err == nil {
 		t.Fatal("empty payload accepted")
 	}
-	if _, err := DecodeExecReq([]byte{3}); err == nil || !strings.Contains(err.Error(), "unsupported exec protocol version") {
-		t.Fatalf("version 3 error = %v", err)
+	if _, err := DecodeExecReq([]byte{4}); err == nil || !strings.Contains(err.Error(), "unsupported exec protocol version") {
+		t.Fatalf("version 4 error = %v", err)
+	}
+	// Version 2 predates the terminal mode field; a newer daemon still serves
+	// that client, with no mode to apply and the pty default left in place.
+	var legacy Enc
+	legacy.U8(2)
+	legacy.U8(0)
+	legacy.U16(0)
+	legacy.U16(0)
+	legacy.Str("")
+	legacy.Str("/bin/x")
+	legacy.U32(1)
+	legacy.Str("/bin/x")
+	legacy.U32(0)
+	legacy.Str("")
+	req, err := DecodeExecReq(legacy.B)
+	if err != nil {
+		t.Fatalf("version 2 request rejected: %v", err)
+	}
+	if req.Termios != nil {
+		t.Fatalf("version 2 request carried a terminal mode: %x", req.Termios)
 	}
 }
 

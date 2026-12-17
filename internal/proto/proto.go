@@ -266,15 +266,34 @@ type ExecReq struct {
 	Dir        string
 	TTY        bool
 	Rows, Cols uint16
+	// Termios is the initiator's terminal mode, captured before any local
+	// passthrough setting was applied, in the layout of pty.Encode. It
+	// initializes the remote pty of a TTY request; a request that carries none
+	// keeps the pty's default mode.
+	Termios []byte
 	// Session names the session this command belongs to. The daemon runs the
 	// command itself, so this is the only way it learns that a command of that
 	// session may change names the session's view has retained.
 	Session string
 }
 
+// execProtocolVersion 3 carries the initiator's terminal mode. Version 2 is
+// still decoded so a newer daemon keeps serving an older client, which cannot
+// send a mode and therefore keeps the pty default.
+const execProtocolVersion = 3
+
+// legacyExecProtocolVersion is what a request without a terminal mode is
+// encoded as: a v2 decoder only rejects the version it sees, so pipe requests
+// keep working against an older daemon and only TTY requests fail there.
+const legacyExecProtocolVersion = 2
+
 func (r *ExecReq) Encode() []byte {
 	var e Enc
-	e.U8(2)
+	version := byte(legacyExecProtocolVersion)
+	if len(r.Termios) > 0 {
+		version = execProtocolVersion
+	}
+	e.U8(version)
 	if r.TTY {
 		e.U8(1)
 	} else {
@@ -293,12 +312,17 @@ func (r *ExecReq) Encode() []byte {
 		e.Str(a)
 	}
 	e.Str(r.Session)
+	if version >= execProtocolVersion {
+		e.U32(uint32(len(r.Termios)))
+		e.Raw(r.Termios)
+	}
 	return e.B
 }
 
 func DecodeExecReq(p []byte) (*ExecReq, error) {
 	d := &Dec{B: p}
-	if version := d.U8(); version != 2 {
+	version := d.U8()
+	if version != 2 && version != execProtocolVersion {
 		return nil, fmt.Errorf("unsupported exec protocol version %d", version)
 	}
 	r := &ExecReq{TTY: d.U8()&1 != 0}
@@ -314,6 +338,17 @@ func DecodeExecReq(p []byte) (*ExecReq, error) {
 		r.Env = append(r.Env, d.Str())
 	}
 	r.Session = d.Str()
+	if version >= 3 {
+		size := int(d.U32())
+		// A mode is bounded by its fixed layout; anything larger is a
+		// malformed request, not another terminal's richer encoding.
+		if d.Err == nil && (size < 0 || size > 64) {
+			return nil, fmt.Errorf("terminal mode is %d bytes", size)
+		}
+		if size > 0 {
+			r.Termios = d.Raw(size)
+		}
+	}
 	if d.Err != nil {
 		return nil, d.Err
 	}

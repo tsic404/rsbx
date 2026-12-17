@@ -218,8 +218,12 @@ do not authorize independent interpreter invocations.
   amd64/arm64. There is no silent weaker execution mode.
 * `fusermount3` and the required mount/PID namespaces; nested user namespaces
   can be disabled explicitly inside an existing container user namespace.
-* Go ≥ 1.24. Build client, daemon and helpers together: execution wire version
-  2 separates the executable target from argv[0] and rejects old records.
+* Go ≥ 1.24. Build client, daemon and helpers together. Execution wire version
+  3 adds the initiator's terminal mode to a TTY request; a request without a
+  mode (every pipe request) stays on version 2. A newer daemon still decodes
+  version 2 from an older client, but a version 2 decoder rejects version 3,
+  so an older daemon fails only a newer client's TTY requests: upgrade the
+  daemon before the client, never the other way round.
 
 ## Container image
 

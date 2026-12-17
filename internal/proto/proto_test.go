@@ -91,6 +91,7 @@ func TestExecReqEncodeDecode__RoundTripsFields(t *testing.T) {
 		Dir:    "/proj",
 		TTY:    true,
 		Rows:   40, Cols: 120,
+		Termios: []byte{0xde, 0xad, 0xbe, 0xef},
 	}
 	got, err := DecodeExecReq(in.Encode())
 	if err != nil {
@@ -98,6 +99,9 @@ func TestExecReqEncodeDecode__RoundTripsFields(t *testing.T) {
 	}
 	if got.Target != in.Target || got.Dir != in.Dir || got.Rows != 40 || !got.TTY || len(got.Argv) != 3 || got.Argv[2] != "/" {
 		t.Fatalf("round trip mismatch: %+v", got)
+	}
+	if string(got.Termios) != string(in.Termios) {
+		t.Fatalf("terminal mode = %x, want %x", got.Termios, in.Termios)
 	}
 }
 
@@ -219,5 +223,27 @@ func TestFxRespEncodeDecode__RoundTripsFieldsAndOptionalLock(t *testing.T) {
 	}
 	if got.Err != "interrupted" || got.Errno != 4 {
 		t.Fatalf("error lost: %+v", got)
+	}
+}
+
+// A request without a terminal mode stays on the older wire version, so a
+// daemon that only decodes version 2 keeps serving pipe requests and rejects
+// only the TTY requests whose mode it cannot honour.
+func TestExecReqEncode__UsesLegacyVersionWithoutTerminalMode(t *testing.T) {
+	pipe := &ExecReq{Target: "/bin/cat", Argv: []string{"/bin/cat"}, Dir: "/tmp"}
+	encoded := pipe.Encode()
+	if len(encoded) == 0 || encoded[0] != legacyExecProtocolVersion {
+		t.Fatalf("pipe request wire version = %d, want %d", encoded[0], legacyExecProtocolVersion)
+	}
+	decoded, err := DecodeExecReq(encoded)
+	if err != nil {
+		t.Fatalf("pipe request no longer decodes: %v", err)
+	}
+	if decoded.Termios != nil || decoded.Target != pipe.Target {
+		t.Fatalf("pipe request round trip = %+v", decoded)
+	}
+	tty := &ExecReq{Target: "/bin/sh", Argv: []string{"/bin/sh"}, TTY: true, Termios: []byte{1, 2, 3}}
+	if encoded := tty.Encode(); encoded[0] != execProtocolVersion {
+		t.Fatalf("TTY request wire version = %d, want %d", encoded[0], execProtocolVersion)
 	}
 }

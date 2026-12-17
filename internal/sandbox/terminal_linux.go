@@ -3,9 +3,6 @@
 package sandbox
 
 import (
-	"fmt"
-	"unsafe"
-
 	"golang.org/x/sys/unix"
 )
 
@@ -35,24 +32,39 @@ func terminalOwnership(fd int) (int, bool, error) {
 	return group, true, nil
 }
 
-// tcsetpgrp from a background group normally generates SIGTTOU. Block that
-// signal on this pinned calling thread only, then restore its exact mask.
-// This prevents restoration from stopping the controller or changing global
-// signal dispositions used by the caller's own terminal handling.
-func setTerminalGroup(fd, group int) error {
-	mask := uint64(1) << uint(unix.SIGTTOU-1)
-	var old uint64
-	_, _, errno := unix.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_BLOCK, uintptr(unsafe.Pointer(&mask)), uintptr(unsafe.Pointer(&old)), 8, 0, 0)
-	if errno != 0 {
-		return fmt.Errorf("block terminal job-control signal: %w", errno)
+// ownedForeground returns the descriptor whose input this process group owns.
+// Ownership is a live question, not a session-long one: the launcher hands the
+// terminal to the entry's group once the sandbox starts, and from then on the
+// queue belongs to the entry.
+func ownedForeground() (int, bool) {
+	for fd := 0; fd < 3; fd++ {
+		group, owned, err := terminalOwnership(fd)
+		if err != nil || !owned || group != unix.Getpgrp() {
+			continue
+		}
+		return fd, true
 	}
-	ioctlErr := unix.IoctlSetPointerInt(fd, unix.TIOCSPGRP, group)
-	_, _, restoreErr := unix.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_SETMASK, uintptr(unsafe.Pointer(&old)), 0, 8, 0, 0)
-	if ioctlErr != nil {
-		return ioctlErr
+	return -1, false
+}
+
+// DiscardPendingInput drops bytes queued on the caller's terminal but not yet
+// read. A session cancelled while its caller still owned input must not hand
+// that input to its own entry or to a session started later; once the entry has
+// the foreground the queue is the entry's and is not the caller's to clear.
+func DiscardPendingInput() {
+	fd, ok := ownedForeground()
+	if !ok {
+		return
 	}
-	if restoreErr != 0 {
-		return fmt.Errorf("restore terminal signal mask: %w", restoreErr)
+	_ = unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIFLUSH)
+}
+
+// DiscardStartInput drops the input a cancelled start still owned. Once the
+// entry has held the terminal the queue is the entry's: this controller is no
+// longer its owner, and the session's own proxy discards what it held.
+func (p *Plan) DiscardStartInput() {
+	if p.entryHeldTerminal.Load() {
+		return
 	}
-	return nil
+	DiscardPendingInput()
 }

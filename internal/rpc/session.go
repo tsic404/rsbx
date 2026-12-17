@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -36,7 +37,37 @@ func RunSessionContext(ctx context.Context, t Target, req *proto.ExecReq, stdin 
 	return runSession(ctx, t.DialContext, req, stdin, stdout, stderr)
 }
 
+// TerminalHooks let the caller own its local terminal for the session's whole
+// life. A job control shell can hand the terminal to a running job without
+// resuming it, so ownership has to be re-read while input is awaited, not only
+// when a read starts, and an interrupt the local line discipline consumed must
+// be replayed as the byte it stood for.
+type TerminalHooks struct {
+	// BeforeWait runs before every wait for input, including the waits that
+	// end in a timeout: the handover that matters sends no signal.
+	BeforeWait func()
+	// Interrupt returns the byte the local line discipline consumed when it
+	// raised the given signal. A nil result keeps the signal path.
+	Interrupt func(signal syscall.Signal) ([]byte, bool)
+}
+
+// stdinRecheck bounds how long a wait for input goes without re-reading the
+// terminal's ownership. The kernel signals nothing when a foreground group
+// changes hands, so a caller that owns a terminal has only this bound between
+// the handover and the mode that follows it.
+const stdinRecheck = 20 * time.Millisecond
+
+// RunSessionContextBeforeRead is RunSessionContext with the hooks a caller that
+// owns the local terminal needs.
+func RunSessionContextBeforeRead(ctx context.Context, t Target, req *proto.ExecReq, stdin io.Reader, stdout, stderr io.Writer, hooks TerminalHooks) (int, error) {
+	return runSessionWithHooks(ctx, t.DialContext, req, stdin, stdout, stderr, hooks)
+}
+
 func runSession(ctx context.Context, dial func(context.Context) (net.Conn, error), req *proto.ExecReq, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return runSessionWithHooks(ctx, dial, req, stdin, stdout, stderr, TerminalHooks{})
+}
+
+func runSessionWithHooks(ctx context.Context, dial func(context.Context) (net.Conn, error), req *proto.ExecReq, stdin io.Reader, stdout, stderr io.Writer, hooks TerminalHooks) (int, error) {
 	if req == nil || req.Target == "" || len(req.Argv) == 0 {
 		return 127, errors.New("rsbx: exec request requires a target and command")
 	}
@@ -78,6 +109,12 @@ func runSession(ctx context.Context, dial func(context.Context) (net.Conn, error
 	src, cancelRead, releaseRead, joinable, err := cancellableReader(stdin)
 	if err != nil {
 		return 127, fmt.Errorf("rsbx: prepare stdin: %w", err)
+	}
+	// A terminal owner re-reads its ownership while input is awaited: nothing
+	// signals a foreground handover that leaves the job stopped.
+	if p, ok := src.(*pollStdin); ok && hooks.BeforeWait != nil {
+		p.onIdle = hooks.BeforeWait
+		p.idle = stdinRecheck
 	}
 	stdinWg.Add(1)
 	go func() {
@@ -143,6 +180,16 @@ func runSession(ctx context.Context, dial func(context.Context) (net.Conn, error
 				sig, ok := s.(syscall.Signal)
 				if !ok {
 					continue
+				}
+				// The local line discipline consumed the key that raised this
+				// signal, so the byte is what the remote's own mode judges.
+				if hooks.Interrupt != nil {
+					if key, ok := hooks.Interrupt(sig); ok {
+						if send(proto.TStdin, key) != nil {
+							return
+						}
+						continue
+					}
 				}
 				binary.BigEndian.PutUint32(b[:], uint32(int32(sig)))
 				if send(proto.TSig, b[:]) != nil {
@@ -252,6 +299,11 @@ type pollStdin struct {
 	wakeW       *os.File
 	cancelOnce  sync.Once
 	releaseOnce sync.Once
+	// onIdle runs before every poll, and again each time a poll times out:
+	// ownership of a terminal changes without a byte or a signal, so the
+	// reader cannot wait for either.
+	onIdle func()
+	idle   time.Duration
 }
 
 func (p *pollStdin) Read(buf []byte) (int, error) {
@@ -262,8 +314,15 @@ func (p *pollStdin) Read(buf []byte) (int, error) {
 		{Fd: int32(p.fd), Events: unix.POLLIN},
 		{Fd: int32(p.wakeFD), Events: unix.POLLIN},
 	}
+	if p.onIdle != nil {
+		p.onIdle()
+	}
 	for {
-		_, err := unix.Poll(fds[:], -1)
+		timeout := -1
+		if p.onIdle != nil {
+			timeout = int(p.idle.Milliseconds())
+		}
+		ready, err := unix.Poll(fds[:], timeout)
 		if err == syscall.EINTR {
 			continue
 		}
@@ -274,7 +333,16 @@ func (p *pollStdin) Read(buf []byte) (int, error) {
 			return 0, os.ErrClosed
 		}
 		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
+			if ready == 0 && p.onIdle != nil {
+				p.onIdle()
+			}
 			continue
+		}
+		// The handover can happen during the wait, so ownership is settled
+		// once more before the bytes are read: the read decides which rules
+		// those bytes are processed by.
+		if p.onIdle != nil {
+			p.onIdle()
 		}
 		n, err := syscall.Read(p.fd, buf)
 		if err == syscall.EINTR || err == syscall.EAGAIN {

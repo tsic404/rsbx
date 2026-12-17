@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"rsbx/internal/proto"
 	"rsbx/internal/pty"
 )
@@ -266,6 +268,15 @@ func (s *Server) execTTY(c net.Conn, req *proto.ExecReq, sess *session) {
 	if !ok {
 		return
 	}
+	var mode *unix.Termios
+	if req.TTY && len(req.Termios) > 0 {
+		var err error
+		if mode, err = pty.Decode(req.Termios); err != nil {
+			proto.WriteFrame(c, proto.TErr, []byte("rsbxd: "+err.Error()))
+			proto.WriteFrame(c, proto.TExit, proto.ExitPayload(127))
+			return
+		}
+	}
 	master, slave, err := pty.Open()
 	if err != nil {
 		proto.WriteFrame(c, proto.TErr, []byte("rsbxd: pty: "+err.Error()))
@@ -274,7 +285,18 @@ func (s *Server) execTTY(c net.Conn, req *proto.ExecReq, sess *session) {
 	}
 	defer master.Close()
 	_ = pty.SetWinsize(master, req.Rows, req.Cols)
-
+	// The remote line discipline starts with the initiator's mode, so an
+	// inherited interrupt character and ISIG are in force before the child can
+	// read. The slave and master share one mode; setting it before the child
+	// starts leaves it no window to observe a default terminal.
+	if mode != nil {
+		if err := pty.Apply(slave, mode); err != nil {
+			slave.Close()
+			proto.WriteFrame(c, proto.TErr, []byte("rsbxd: "+err.Error()))
+			proto.WriteFrame(c, proto.TExit, proto.ExitPayload(127))
+			return
+		}
+	}
 	cmd := s.build(req, dir)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	// A pty session is its own session, with the pty slave as controlling
