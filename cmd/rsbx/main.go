@@ -119,14 +119,7 @@ func runCLI() (code int) {
 			return report(err)
 		}
 	}
-	defer func() {
-		if err := plan.Close(); err != nil {
-			_ = report(fmt.Errorf("session cleanup: %w", err))
-			if code == 0 {
-				code = 1
-			}
-		}
-	}()
+	defer func() { code = finishSession(code, plan.Close) }()
 	if *noMount {
 		fmt.Print(plan.Explain())
 		return 0
@@ -278,6 +271,17 @@ func interruptedCode(ctx context.Context) int {
 func interruptedExit(plan *sandbox.Plan, ctx context.Context) int {
 	plan.DiscardStartInput()
 	return interruptedCode(ctx)
+}
+
+// finishSession releases the session after the entry has ended and returns the
+// caller-visible status. A cleanup fault is still reported on stderr, but it
+// never replaces an entry status that has already been decided: the frozen
+// result is the entry's own exit state once the handback has succeeded.
+func finishSession(code int, release func() error) int {
+	if err := release(); err != nil {
+		_ = report(fmt.Errorf("session cleanup: %w", err))
+	}
+	return code
 }
 
 func report(err error) int {

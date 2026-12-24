@@ -151,6 +151,42 @@ func TestReport__WritesDiagnosticToStderrAndReturnsOne(t *testing.T) {
 	}
 }
 
+// A cleanup fault after the entry has ended is a diagnostic, not a result: the
+// caller still observes the entry's own status, because the frozen criterion
+// fixes that status once the handback succeeds.
+func TestFinishSession__KeepsEntryStatusWhenCleanupFails(t *testing.T) {
+	for _, entryStatus := range []int{0, 7} {
+		t.Run(fmt.Sprintf("entry-%d", entryStatus), func(t *testing.T) {
+			stderr := rsbxTestCaptureStderr(t, func() {
+				got := finishSession(entryStatus, func() error {
+					return errors.New("unmount: device or resource busy")
+				})
+				if got != entryStatus {
+					t.Fatalf("finishSession = %d, want the entry status %d", got, entryStatus)
+				}
+			})
+			if want := "rsbx: session cleanup: unmount: device or resource busy\n"; stderr != want {
+				t.Fatalf("cleanup diagnostic = %q, want %q", stderr, want)
+			}
+		})
+	}
+}
+
+func TestFinishSession__CleanReleaseReturnsEntryStatusWithoutDiagnostic(t *testing.T) {
+	for _, entryStatus := range []int{0, 7, 125} {
+		t.Run(fmt.Sprintf("entry-%d", entryStatus), func(t *testing.T) {
+			stderr := rsbxTestCaptureStderr(t, func() {
+				if got := finishSession(entryStatus, func() error { return nil }); got != entryStatus {
+					t.Fatalf("finishSession = %d, want the entry status %d", got, entryStatus)
+				}
+			})
+			if stderr != "" {
+				t.Fatalf("clean release wrote a diagnostic: %q", stderr)
+			}
+		})
+	}
+}
+
 func rsbxTestCaptureStderr(t *testing.T, fn func()) string {
 	t.Helper()
 	r, w, err := os.Pipe()
