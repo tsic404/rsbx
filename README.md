@@ -212,6 +212,63 @@ before startup. Unresolvable assets fail explicitly. Extra package data and
 dynamic plugins require explicit read-only resource paths; runtime dependencies
 do not authorize independent interpreter invocations.
 
+## Daemon live upgrade
+
+A Unix-socket daemon on Linux can hand its listening entry to a new binary
+without interrupting sessions that the old process already accepted. The old
+generation keeps serving its connections and exits on its own after the last
+one settles. This requires the same host and user, one Unix socket path whose
+permissions and configuration do not change, and a compatible pair of daemon
+versions (both must report the same handover protocol through
+`rsbxd -handover-probe`). A TCP-only deployment refuses online upgrade
+explicitly when started with `-control <path>` (otherwise it has no
+management entry; restore it with a stopping restart).
+
+The restricted management entry lives next to the socket at `<socket>.ctl`
+(or the path given with `-control`). It is a Unix socket with mode `0600`, and
+every request is checked against the daemon owner's UID. It is not reachable
+through the session socket. From the daemon host:
+
+```sh
+rsbxd -socket ~/.rsbx/daemon.sock -upgrade /abs/path/to/new/rsbxd
+rsbxd -socket ~/.rsbx/daemon.sock -upgrade-query latest
+rsbxd -socket ~/.rsbx/daemon.sock -upgrade-wait latest -upgrade-wait-seconds 30
+rsbxd -socket ~/.rsbx/daemon.sock -upgrade-force <draining-generation>
+```
+
+Each command prints one JSON response (`ok`, `status`, `attempt`, `error`).
+An attempt starts within a fixed 30-second monotonic deadline; failure before
+the switch revokes the candidate and leaves the old generation receiving.
+Takeover is recorded as complete only after the new receiver actually begins
+accepting; the old generation can exit first, and the receiver's later
+activation completes the same attempt. The deadline check is made after the
+access record lock is acquired, so time spent waiting on the record counts.
+The record retains non-reused attempt and generation ids, both versions,
+the current receiver generation, the phase, failure or end reason and the old
+generation's unsettled connection count in `<socket>.lifecycle` next to the
+socket. Replacing files on disk alone never starts a handover.
+
+Startup and process-management constraints for deployments using this path:
+
+* The deployment manager must let the old process exit without killing its
+  successor. The candidate is started by the old generation and is reparented
+  when the old one exits; a supervisor that kills its whole control group
+  (for example systemd's default `KillMode=control-group`) or an `ExecStopPost`
+  cleanup would kill the new receiver. Use a mode that leaves descendants
+  alive (such as `KillMode=process`), or start the daemon outside such a unit.
+* Do not recreate or unlink the socket path during an upgrade, and keep the
+  same user, socket directory and configuration. Keep `<socket>.lock` and
+  `<socket>.lifecycle*` alongside the socket.
+* An older daemon that has no management entry or handover support cannot be
+  moved in place: stop it and start the new binary as a maintenance restart.
+  That restart is not a zero-downtime upgrade.
+* If the new receiver exits abnormally, including after the old generation has
+  exited, result queries report the entry as failed unless a later handover
+  has already taken the entry over; the draining old generation does not take
+  it back. Confirm the old generation has finished draining (or let it
+  finish), then restore one receiver by starting a fresh daemon on the same
+  socket path.
+
 ## Requirements
 
 * Linux ≥ 5.13 for Landlock and the architecture's ptrace exec tracing on

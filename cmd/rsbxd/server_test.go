@@ -28,7 +28,11 @@ func TestDaemonMainHelper(t *testing.T) {
 	case "stdio":
 		os.Args = []string{"rsbxd", "-stdio"}
 	case "serve":
-		os.Args = []string{"rsbxd", "-socket", os.Getenv("RSBX_TEST_RSBXD_SOCKET")}
+		args := []string{"rsbxd", "-socket", os.Getenv("RSBX_TEST_RSBXD_SOCKET")}
+		if control := os.Getenv("RSBX_TEST_RSBXD_CONTROL"); control != "" {
+			args = append(args, "-control", control)
+		}
+		os.Args = args
 	case "listen-without-ca":
 		os.Args = []string{"rsbxd", "-listen", "127.0.0.1:0"}
 	default:
@@ -38,6 +42,18 @@ func TestDaemonMainHelper(t *testing.T) {
 	// The daemon's non-looping modes are served by returning from main. Exiting
 	// here keeps the child a real command (status 0) and lets the coverage
 	// runtime flush counters, which a plain return through testing does not.
+	os.Exit(0)
+}
+
+// TestDaemonHandoverProbeHelper answers a handover probe the same way the real
+// rsbxd binary does, so a wrapper script can present the test binary as a
+// candidate artifact.
+func TestDaemonHandoverProbeHelper(t *testing.T) {
+	if os.Getenv("RSBX_TEST_RSBXD_PROBE") == "" {
+		return
+	}
+	os.Args = []string{"rsbxd", "-handover-probe"}
+	main()
 	os.Exit(0)
 }
 
@@ -223,9 +239,9 @@ func TestDaemonListenWithoutClientCA__RefusesBeforeBinding(t *testing.T) {
 // serves the socket, so the start is refused instead of racing for the path.
 func TestLockInstanceUnopenablePath__Refused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "d.sock.lock")
-	unlock, err := lockInstance(path)
+	lock, err := lockInstance(path)
 	if err == nil {
-		unlock()
+		lock.Close()
 		t.Fatal("lockInstance accepted a path it cannot create")
 	}
 	if !errors.Is(err, os.ErrNotExist) {

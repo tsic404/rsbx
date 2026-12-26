@@ -11,15 +11,15 @@ import (
 // "daemon hangs" and is nearly impossible to see from the outside.
 func TestLockInstanceWhileHeld__SecondHolderRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "d.sock.lock")
-	unlock, err := lockInstance(path)
+	lock, err := lockInstance(path)
 	if err != nil {
 		t.Fatalf("first holder refused: %v", err)
 	}
-	defer unlock()
+	defer lock.Close()
 
-	if unlock2, err := lockInstance(path); err == nil {
+	if lock2, err := lockInstance(path); err == nil {
 		// Release immediately so the second acquisition is not leaked.
-		unlock2()
+		lock2.Close()
 		t.Fatal("a second holder acquired the same lock")
 	}
 }
@@ -28,15 +28,15 @@ func TestLockInstanceWhileHeld__SecondHolderRefused(t *testing.T) {
 // follow the process, not the path.
 func TestLockInstanceAfterUnlock__SecondHolderSucceeds(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "d.sock.lock")
-	unlock, err := lockInstance(path)
+	lock, err := lockInstance(path)
 	if err != nil {
 		t.Fatalf("first holder refused: %v", err)
 	}
-	unlock()
+	lock.Close()
 
-	unlock2, err := lockInstance(path)
+	lock2, err := lockInstance(path)
 	if err != nil {
 		t.Fatalf("second holder refused after release: %v", err)
 	}
-	unlock2()
+	lock2.Close()
 }
