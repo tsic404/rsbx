@@ -91,6 +91,8 @@ type Plan struct {
 	Target rpc.Target
 	// Local is the path policy: trees served from this machine.
 	Local *paths.Set
+	// Excludes are paths the daemon answers even though Local covers them.
+	Excludes *paths.Exclusions
 	// Exec is the executable policy.
 	Exec *policy.Policy
 	// Reverse is the live reverse-exec channel, once Run opened one. It is
@@ -179,6 +181,10 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	excludes, err := paths.NewExclusions(cfg.Local.ExcludePaths)
+	if err != nil {
+		return nil, fmt.Errorf("local.exclude_paths: %w", err)
+	}
 	p := &Plan{
 		Cfg:          cfg,
 		Mount:        cfg.Sandbox.Mount,
@@ -187,6 +193,7 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 		Guard:        guard,
 		Target:       target,
 		Local:        mergePaths(local, machine),
+		Excludes:     excludes,
 		Exec:         pol,
 		reverseAllow: reverseAllow,
 	}
@@ -425,10 +432,20 @@ func (p *Plan) Layout() *fusefs.Layout {
 		// No SystemLinks: the merged-usr symlinks belong to the daemon's
 		// tree, and inventing them here would hand the sandbox a host /lib
 		// that the policy never granted.
-		Synthetic:      append([]string(nil), synthetic...),
-		SyntheticFiles: append([]string(nil), syntheticFiles...),
-		HostDirs:       hostDirs,
+		Synthetic:       append([]string(nil), synthetic...),
+		SyntheticFiles:  append([]string(nil), syntheticFiles...),
+		HostDirs:        hostDirs,
+		ExcludePatterns: excludeLayoutPatterns(p.Excludes),
 	}
+}
+
+func excludeLayoutPatterns(excl *paths.Exclusions) []fusefs.ExcludePattern {
+	patterns := excl.Patterns()
+	out := make([]fusefs.ExcludePattern, 0, len(patterns))
+	for _, ex := range patterns {
+		out = append(out, fusefs.ExcludePattern{Path: ex.Path, Glob: ex.Glob, Anchor: ex.Anchor, AnchorResolved: ex.AnchorResolved})
+	}
+	return out
 }
 
 // mountRoot is private to the filesystem worker. The controller receives a

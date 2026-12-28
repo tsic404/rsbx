@@ -15,6 +15,7 @@ socket    = "/tmp/rsbx.sock"
 allow = ["/usr/bin", "/bin", "/opt/my tools/bin"]
 paths = ["/work", "/home/u/repos"]
 read_only_paths = ["/usr"]
+exclude_paths = ["/work/secrets", "/tasks/*/home/skills"]
 entry = "/usr/bin/bash"
 
 [sandbox]
@@ -38,6 +39,10 @@ func TestParseSampleConfig__PopulatesDaemonAndLocalFields(t *testing.T) {
 	}
 	if len(cfg.Local.Paths) != 2 || len(cfg.Local.ReadOnlyPaths) != 1 {
 		t.Errorf("paths = %v read-only = %v", cfg.Local.Paths, cfg.Local.ReadOnlyPaths)
+	}
+	wantExclude := []string{"/work/secrets", "/tasks/*/home/skills"}
+	if strings.Join(cfg.Local.ExcludePaths, "|") != strings.Join(wantExclude, "|") {
+		t.Errorf("exclude_paths = %v, want %v", cfg.Local.ExcludePaths, wantExclude)
 	}
 }
 
@@ -66,6 +71,9 @@ func TestLoadMissingFile__AppliesDefaults(t *testing.T) {
 	}
 	if len(cfg.Local.ReadOnlyPaths) != 0 {
 		t.Errorf("default read_only_paths = %v, want empty", cfg.Local.ReadOnlyPaths)
+	}
+	if len(cfg.Local.ExcludePaths) != 0 {
+		t.Errorf("default exclude_paths = %v, want empty", cfg.Local.ExcludePaths)
 	}
 }
 

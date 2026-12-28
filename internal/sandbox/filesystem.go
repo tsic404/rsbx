@@ -52,6 +52,11 @@ type filesystemSpec struct {
 	// created after the mount exists. Expanded roots in Config.Local cover what
 	// existed at session start; these patterns cover what appears later.
 	DynamicLocal []dynamicLocalSpec `json:"dynamic_local,omitempty"`
+	// ExcludePatterns carries local.exclude_paths rules that may match a tree
+	// created after the mount exists. The controller validates the whole list;
+	// the worker applies the same list so an exclusion is honoured before a
+	// newly matched root is opened.
+	ExcludePatterns []excludeSpec `json:"exclude_patterns,omitempty"`
 	// DisableDynamicRefresh is a test-only negative control: when set, dynamic
 	// globs are not re-evaluated after mount. It proves the view depends on the
 	// runtime refresh path.
@@ -63,6 +68,13 @@ type dynamicLocalSpec struct {
 	Anchor         string `json:"anchor"`
 	AnchorResolved string `json:"anchor_resolved,omitempty"`
 	ReadOnly       bool   `json:"read_only,omitempty"`
+}
+
+type excludeSpec struct {
+	Path           string `json:"path"`
+	Glob           bool   `json:"glob,omitempty"`
+	Anchor         string `json:"anchor,omitempty"`
+	AnchorResolved string `json:"anchor_resolved,omitempty"`
 }
 
 type filesystemReady struct {
@@ -394,6 +406,14 @@ func runFilesystem(fd int) int {
 	for _, pat := range spec.DynamicLocal {
 		layout.DynamicLocal = append(layout.DynamicLocal, fusefs.DynamicPattern{Glob: pat.Glob, Anchor: pat.Anchor, AnchorResolved: pat.AnchorResolved, ReadOnly: pat.ReadOnly})
 	}
+	if len(spec.ExcludePatterns) > 0 {
+		// The controller froze the anchor resolution at session start; the
+		// worker must judge by that snapshot rather than re-resolve now.
+		layout.ExcludePatterns = make([]fusefs.ExcludePattern, 0, len(spec.ExcludePatterns))
+		for _, pat := range spec.ExcludePatterns {
+			layout.ExcludePatterns = append(layout.ExcludePatterns, fusefs.ExcludePattern{Path: pat.Path, Glob: pat.Glob, Anchor: pat.Anchor, AnchorResolved: pat.AnchorResolved})
+		}
+	}
 	layout.DisableDynamicRefresh = spec.DisableDynamicRefresh
 	srv, err := plan.mountRoot(layout)
 	if err != nil {
@@ -456,7 +476,12 @@ func (p *Plan) refreshSessionPaths() error {
 	if err != nil {
 		return err
 	}
+	excludes, err := paths.NewExclusions(p.Cfg.Local.ExcludePaths)
+	if err != nil {
+		return fmt.Errorf("local.exclude_paths: %w", err)
+	}
 	p.Local = p.Local.With(writable).With(readOnly).WithResolvedAnchors()
+	p.Excludes = excludes
 	if p.Workspace == nil {
 		return nil
 	}
@@ -596,6 +621,15 @@ func (p *Plan) dynamicLocalSpecs() []dynamicLocalSpec {
 	return specs
 }
 
+func (p *Plan) excludeSpecs() []excludeSpec {
+	patterns := p.Excludes.Patterns()
+	specs := make([]excludeSpec, 0, len(patterns))
+	for _, ex := range patterns {
+		specs = append(specs, excludeSpec{Path: ex.Path, Glob: ex.Glob, Anchor: ex.Anchor, AnchorResolved: ex.AnchorResolved})
+	}
+	return specs
+}
+
 func (p *Plan) startFilesystem(ctx context.Context) error {
 	cfg := *p.Cfg
 	cfg.Local = p.Cfg.Local
@@ -614,6 +648,7 @@ func (p *Plan) startFilesystem(ctx context.Context) error {
 		RuntimePaths: p.Exec.RuntimePaths(),
 	}
 	spec.DynamicLocal = p.dynamicLocalSpecs()
+	spec.ExcludePatterns = p.excludeSpecs()
 	spec.GlobRoots = p.Local.GlobRoots()
 	spec.DisableDynamicRefresh = testDisableDynamicRefresh()
 	// Pin this session's allocated directories so the worker can release

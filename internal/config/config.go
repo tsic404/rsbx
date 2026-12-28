@@ -57,6 +57,10 @@ type Local struct {
 	// ReadOnlyPaths are served locally but cannot be modified. Toolchain
 	// directories belong here; anything holding user state does not.
 	ReadOnlyPaths []string `json:"read_only_paths"`
+	// ExcludePaths are answered by the daemon even when a local tree covers
+	// them. They carve names out of Paths and ReadOnlyPaths without changing
+	// what the local trees declare for validation.
+	ExcludePaths []string `json:"exclude_paths"`
 	// Entry is the shell started inside the sandbox.
 	Entry string `json:"entry"`
 }
@@ -183,6 +187,9 @@ func expandHome(cfg *Config) {
 	for i := range cfg.Local.ReadOnlyPaths {
 		cfg.Local.ReadOnlyPaths[i] = fix(cfg.Local.ReadOnlyPaths[i])
 	}
+	for i := range cfg.Local.ExcludePaths {
+		cfg.Local.ExcludePaths[i] = fix(cfg.Local.ExcludePaths[i])
+	}
 }
 
 func assign(cfg *Config, table, key, raw string) error {
@@ -238,6 +245,8 @@ func assign(cfg *Config, table, key, raw string) error {
 			return list(&cfg.Local.Paths)
 		case "read_only_paths":
 			return list(&cfg.Local.ReadOnlyPaths)
+		case "exclude_paths":
+			return list(&cfg.Local.ExcludePaths)
 		case "entry":
 			return str(&cfg.Local.Entry)
 		}

@@ -98,6 +98,11 @@ paths = []
 # use this only for extra resources such as an agent's installed package data.
 read_only_paths = []
 
+# Paths answered by the daemon even when `paths` or `read_only_paths` covers
+# them. Entries use the same absolute-path and glob syntax as `paths`; a path
+# without a positive local rule is not affected.
+# exclude_paths = ["/tasks/*/home/skills"]
+
 # There is no [remote] table and no daemon-side root. rsbxd runs on the remote
 # host and its / is that machine's own root: a path you see in the sandbox is a
 # path the daemon can open, sent verbatim.
