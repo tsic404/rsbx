@@ -60,6 +60,7 @@ tls_ca = "~"
 [local]
 paths = ["~/repos", "~", "/abs"]
 read_only_paths = ["~/toolchain"]
+exclude_paths = ["~/excluded"]
 [sandbox]
 mount = "~/sandbox"
 cache = "~/cache"
@@ -74,6 +75,7 @@ cache = "~/cache"
 		{cfg.Local.Paths[1], home},
 		{cfg.Local.Paths[2], "/abs"},
 		{cfg.Local.ReadOnlyPaths[0], filepath.Join(home, "toolchain")},
+		{cfg.Local.ExcludePaths[0], filepath.Join(home, "excluded")},
 		{cfg.Sandbox.Mount, filepath.Join(home, "sandbox")},
 		{cfg.Sandbox.Cache, filepath.Join(home, "cache")},
 	} {

@@ -278,6 +278,41 @@ func (p Pattern) Intersects(tree string) bool {
 	return true
 }
 
+// MayMatchBelow reports whether the pattern can match a path strictly below
+// tree. A directory can hold names the pattern claims only in that case, so
+// callers use it to decide whether the daemon's listing must be consulted.
+func (p Pattern) MayMatchBelow(tree string) bool {
+	if p.Glob == "" || !filepath.IsAbs(tree) {
+		return false
+	}
+	tree = filepath.Clean(tree)
+	anchor := filepath.Clean(p.Anchor)
+	if anchor == "" || anchor == "." {
+		anchor = patternAnchor(p.Glob)
+	}
+	suffix := globSuffix(p.Glob, anchor)
+	anchorParts := splitPathParts(anchor)
+	suffixParts := splitPathParts(suffix)
+	globParts := append(append([]string{}, anchorParts...), suffixParts...)
+	treeParts := splitPathParts(tree)
+	if len(globParts) <= len(treeParts) {
+		return false
+	}
+	for i := range treeParts {
+		if i < len(anchorParts) {
+			if treeParts[i] != anchorParts[i] {
+				return false
+			}
+			continue
+		}
+		hit, err := path.Match(globParts[i], treeParts[i])
+		if err != nil || !hit {
+			return false
+		}
+	}
+	return true
+}
+
 func globSuffix(glob, anchor string) string {
 	glob = filepath.Clean(glob)
 	anchor = filepath.Clean(anchor)

@@ -100,6 +100,16 @@ func TestPrepareInvalidPlan__IsRejected(t *testing.T) {
 			want:   "not absolute",
 		},
 		{
+			name:   "relative_exclude_path",
+			mutate: func(_ string, cfg *config.Config) { cfg.Local.ExcludePaths = []string{"skills"} },
+			want:   `local.exclude_paths: path "skills" is not absolute`,
+		},
+		{
+			name:   "malformed_exclude_glob",
+			mutate: func(_ string, cfg *config.Config) { cfg.Local.ExcludePaths = []string{"/tasks/[/home"} },
+			want:   `local.exclude_paths: bad pattern "/tasks/[/home"`,
+		},
+		{
 			name: "tls_without_trust_anchor",
 			mutate: func(_ string, cfg *config.Config) {
 				cfg.Daemon.Transport = "tls"

@@ -73,6 +73,10 @@ type Layout struct {
 	// match makes that directory a local tree, the same as if it had existed
 	// when the session started.
 	DynamicLocal []DynamicPattern
+	// ExcludePatterns are local.exclude_paths rules: paths the daemon answers
+	// even though a local tree covers them. A glob is matched against the
+	// path and each ancestor, the same way dynamic local patterns are.
+	ExcludePatterns []ExcludePattern
 	// DisableDynamicRefresh keeps dynamic globs from being re-evaluated at
 	// runtime. Tests use it to prove a case depends on the refresh path rather
 	// than on startup state.
@@ -103,6 +107,15 @@ type DynamicPattern struct {
 	Anchor         string
 	AnchorResolved string
 	ReadOnly       bool
+}
+
+// ExcludePattern is one local.exclude_paths entry. Literal entries match their
+// exact path; glob entries are matched component by component.
+type ExcludePattern struct {
+	Path           string
+	Glob           bool
+	Anchor         string
+	AnchorResolved string
 }
 
 type Node struct {
@@ -464,9 +477,15 @@ func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		return n.handleGetattr(h, out)
 	}
 	p := n.currentPath()
-	if held, ok := n.state.retainedResolve(p); ok && remoteDerived(held) {
-		out.Attr = attrOfRemote(held.attr, remoteIno(held.attr, p))
-		return 0
+	// A retained reply only applies while the current decision still answers
+	// from the daemon: an exclusion or a deeper local rule can move the path
+	// to the other side, and the other side's attributes must not be served
+	// from a cached answer.
+	if r := n.state.route(p); r.kind == sourceRemote || r.kind == sourceUnion {
+		if held, ok := n.state.retainedResolve(p); ok && remoteDerived(held) {
+			out.Attr = attrOfRemote(held.attr, remoteIno(held.attr, p))
+			return 0
+		}
 	}
 	switch n.src.kind {
 	case sourceHost:
@@ -641,7 +660,8 @@ func (h *handle) loadEntries() syscall.Errno {
 			return errnoFromErr(err)
 		}
 		entries = make([]proto.DirEntry, len(local))
-		for i, entry := range local {
+		keep := 0
+		for _, entry := range local {
 			mode := uint32(proto.SIFREG)
 			switch {
 			case entry.IsDir():
@@ -649,7 +669,26 @@ func (h *handle) loadEntries() syscall.Errno {
 			case entry.Type()&os.ModeSymlink != 0:
 				mode = proto.SIFLNK
 			}
-			entries[i] = proto.DirEntry{Name: entry.Name(), Mode: mode}
+			child := proto.DirEntry{Name: entry.Name(), Mode: mode}
+			if h.state.hasExclusionBelow(h.path) {
+				// An exclusion under this directory hands those names to the
+				// daemon. A local entry the decision no longer claims must not
+				// be listed from this side, or it would hide the daemon's
+				// entry of the same name.
+				if h.state.route(path.Join(h.path, child.Name)).kind != sourceHost {
+					continue
+				}
+			}
+			entries[keep] = child
+			keep++
+		}
+		entries = entries[:keep]
+		if h.state.hasExclusionBelow(h.path) {
+			remote, errno := h.remoteEntries()
+			if errno != 0 {
+				return errno
+			}
+			entries = append(entries, remote...)
 		}
 		sortEntries(entries)
 	} else if h.rhandle != 0 {
@@ -725,6 +764,44 @@ func (h *handle) loadEntries() syscall.Errno {
 	}
 	h.ents, h.listed = entries, true
 	return 0
+}
+
+// remoteEntries lists the daemon's children of a local directory whose
+// descendants include an ownership boundary. The caller merges them with the
+// local entries it kept, so a child the decision answers on the other side is
+// never listed twice. Only names the daemon owns are returned: a name this
+// machine claimed stays on this side.
+func (h *handle) remoteEntries() ([]proto.DirEntry, syscall.Errno) {
+	resp, err := h.lay.Remote.Do(&proto.FxReq{Op: proto.FxList, Path: h.path})
+	if err != nil {
+		return nil, errnoFromErr(err)
+	}
+	if resp == nil {
+		return nil, syscall.EIO
+	}
+	if resp.Errno != 0 {
+		errno := syscall.Errno(resp.Errno)
+		// A directory the daemon does not have simply has no remote entries;
+		// every other failure is reported to the caller.
+		if errno == syscall.ENOENT || errno == syscall.ENOTDIR {
+			return nil, 0
+		}
+		return nil, errno
+	}
+	if resp.Kind == proto.KNone || resp.Kind == proto.KErr {
+		return nil, 0
+	}
+	if resp.Kind != proto.KDir {
+		return nil, syscall.EIO
+	}
+	kept := make([]proto.DirEntry, 0, len(resp.Ents))
+	for _, entry := range resp.Ents {
+		switch h.state.route(path.Join(h.path, entry.Name)).kind {
+		case sourceRemote, sourceUnion:
+			kept = append(kept, entry)
+		}
+	}
+	return kept, 0
 }
 
 func (h *handle) Readdirent(ctx context.Context) (*fuse.DirEntry, syscall.Errno) {
@@ -1526,6 +1603,9 @@ func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 		if r.readOnly {
 			return syscall.EROFS
 		}
+		if errno := n.boundaryErrno(p, r); errno != 0 {
+			return errno
+		}
 		parent, child, err := r.tree.parent(r.relative)
 		if err != nil {
 			return errnoFromErr(err)
@@ -1563,6 +1643,9 @@ func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	case sourceHost:
 		if r.readOnly {
 			return syscall.EROFS
+		}
+		if errno := n.boundaryErrno(p, r); errno != 0 {
+			return errno
 		}
 		parent, child, err := r.tree.parent(r.relative)
 		if err != nil {
@@ -1709,7 +1792,8 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	}
 	switch oldRoute.kind {
 	case sourceHost:
-		if oldRoute.readOnly || newRoute.readOnly || n.state.isDirectory(from) || n.state.isDirectory(to) {
+		if oldRoute.readOnly || newRoute.readOnly || n.state.isDirectory(from) || n.state.isDirectory(to) ||
+			n.boundaryErrno(from, oldRoute) != 0 || n.boundaryErrno(to, newRoute) != 0 {
 			return syscall.EROFS
 		}
 		oldParent, oldName, err := oldRoute.tree.parent(oldRoute.relative)
@@ -1737,6 +1821,31 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	n.state.forgetPath(from)
 	n.state.forgetPath(to)
 	n.repoint(moved(name, from, to))
+	return 0
+}
+
+// boundaryErrno rejects removing or renaming a local directory whose
+// descendants include an ownership boundary. The directory on this machine no
+// longer holds everything under its name, so moving or unlinking it would
+// strand the daemon-owned entries beneath it.
+func (n *Node) boundaryErrno(p string, r route) syscall.Errno {
+	if r.kind != sourceHost || r.tree == nil || !n.state.hasExclusionBelow(p) {
+		return 0
+	}
+	host, owned, err := n.state.resolveHost(p, r)
+	if err != nil {
+		return 0
+	}
+	if owned {
+		defer host.close()
+	}
+	attr, err := host.stat()
+	if err != nil {
+		return 0
+	}
+	if kind(attr.Mode) == proto.SIFDIR {
+		return syscall.EROFS
+	}
 	return 0
 }
 

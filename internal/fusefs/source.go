@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"rsbx/internal/paths"
 	"rsbx/internal/proto"
 )
 
@@ -79,6 +80,13 @@ type mountState struct {
 	err         error
 	dynamic     []DynamicPattern
 	noRefresh   bool
+	// exclude holds local.exclude_paths rules. A path matched by one at or
+	// above the deepest positive rule's depth is answered by the daemon.
+	exclude []ExcludePattern
+	// positive lists every configured local tree rule with its component
+	// depth. Excluded roots stay here: their depth still decides deeper names,
+	// and their read-only declaration still covers a re-included path.
+	positive []positiveRule
 	// globRoots is the set of prefixes the configuration produced by glob
 	// expansion. It is the only source of "this root follows its name": a
 	// prefix a literal entry names keeps its pinned inode even when a pattern
@@ -111,6 +119,15 @@ type mountState struct {
 	// order, so a fact learned by a later request is not overwritten by a reply
 	// to an earlier one.
 	seq uint64
+}
+
+// positiveRule is one configured local tree rule. Depth counts path
+// components, so a rule's specificity is compared independently of glob text
+// length and declaration order.
+type positiveRule struct {
+	prefix   string
+	depth    int
+	readOnly bool
 }
 
 // dirFact is an inode identity and the request that confirmed it.
@@ -157,6 +174,14 @@ func newMountState(l *Layout) *mountState {
 		dirIDs:   map[string]dirFact{},
 	}
 	s.dynamic = append([]DynamicPattern(nil), l.DynamicLocal...)
+	for _, ex := range l.ExcludePatterns {
+		if !path.IsAbs(ex.Path) {
+			s.setError(fmt.Errorf("exclude path %q is not absolute", ex.Path))
+			continue
+		}
+		ex.Path = path.Clean(ex.Path)
+		s.exclude = append(s.exclude, ex)
+	}
 	if len(l.GlobRoots) != 0 {
 		s.globRoots = make(map[string]bool, len(l.GlobRoots))
 		for _, root := range l.GlobRoots {
@@ -180,6 +205,13 @@ func newMountState(l *Layout) *mountState {
 				s.exactRoots[prefix] = true
 			}
 			readOnly := !l.Local.Writable(prefix)
+			s.positive = append(s.positive, positiveRule{prefix: prefix, depth: pathDepth(prefix), readOnly: readOnly})
+			if depth, matched := s.exclusionDepth(prefix); matched && depth >= pathDepth(prefix) {
+				// The daemon answers this root, so no host descriptor is
+				// opened for it. A deeper positive rule is a separate root and
+				// is installed on its own.
+				continue
+			}
 			// An exact configuration entry keeps the inode it was validated
 			// against: a path replaced after the mount must not redirect the
 			// tree. A prefix a glob selected is installed from the pattern's
@@ -531,6 +563,168 @@ func patternAnchor(glob string) string {
 	return path.Dir(prefix)
 }
 
+// pathDepth counts the components of a cleaned absolute path. The root has
+// depth zero. Comparing depth instead of string length or declaration order
+// measures how specific a rule is.
+func pathDepth(p string) int {
+	p = path.Clean(p)
+	if p == "/" || p == "." || p == "" {
+		return 0
+	}
+	return strings.Count(p, "/")
+}
+
+func coversPath(prefix, filename string) bool {
+	if prefix == "/" {
+		return strings.HasPrefix(filename, "/")
+	}
+	return filename == prefix || strings.HasPrefix(filename, prefix+"/")
+}
+
+// exclusionDepth reports the depth of the deepest exclusion matching p or one
+// of its ancestors. The second result separates "no exclusion matched" from a
+// match at the root, which also has depth zero.
+func (s *mountState) exclusionDepth(p string) (int, bool) {
+	if len(s.exclude) == 0 || !strings.HasPrefix(p, "/") {
+		return 0, false
+	}
+	candidate := path.Clean(p)
+	for {
+		for i := range s.exclude {
+			rule := &s.exclude[i]
+			if rule.Glob {
+				if hit, err := path.Match(rule.Path, candidate); err != nil || !hit {
+					continue
+				}
+			} else if candidate != rule.Path {
+				continue
+			}
+			return pathDepth(candidate), true
+		}
+		if candidate == "/" {
+			return 0, false
+		}
+		candidate = path.Dir(candidate)
+	}
+}
+
+// positiveFor returns the deepest positive rule covering p and whether a
+// covering positive rule at that depth is read-only. Configured roots are used
+// rather than installed trees, so an excluded root still competes by depth and
+// its read-only declaration still covers a deeper re-included path.
+func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
+	for _, tree := range s.trees {
+		if !coversPath(tree.prefix, p) {
+			continue
+		}
+		d := pathDepth(tree.prefix)
+		if !ok || d > depth {
+			depth, readOnly, ok = d, tree.readOnly, true
+		} else if d == depth {
+			readOnly = readOnly || tree.readOnly
+		}
+	}
+	for i := range s.positive {
+		rule := &s.positive[i]
+		if !coversPath(rule.prefix, p) {
+			continue
+		}
+		if !ok || rule.depth > depth {
+			depth, readOnly, ok = rule.depth, rule.readOnly, true
+			continue
+		}
+		if rule.depth == depth {
+			readOnly = readOnly || rule.readOnly
+		}
+	}
+	if prefix, _, _, ro, dynOK := s.dynamicTreeFor(p); dynOK {
+		d := pathDepth(prefix)
+		if !ok || d > depth {
+			depth, readOnly, ok = d, ro, true
+		} else if d == depth {
+			readOnly = readOnly || ro
+		}
+	}
+	return depth, readOnly, ok
+}
+
+// anyReadOnly reports whether any configured read-only local rule covers p,
+// including rules that lost to an exclusion: a path a deeper rule brings back
+// to this machine stays read-only when a read-only declaration covers it.
+func (s *mountState) anyReadOnly(p string) bool {
+	for i := range s.positive {
+		if s.positive[i].readOnly && coversPath(s.positive[i].prefix, p) {
+			return true
+		}
+	}
+	for _, pat := range s.dynamic {
+		if !pat.ReadOnly {
+			continue
+		}
+		candidate := path.Clean(p)
+		for {
+			if hit, err := path.Match(pat.Glob, candidate); err == nil && hit {
+				return true
+			}
+			if candidate == "/" {
+				break
+			}
+			candidate = path.Dir(candidate)
+		}
+	}
+	return false
+}
+
+// localDecision reports whether the local rules claim p and, when an exclusion
+// also applies, which side wins. An exception only carves paths out of local
+// trees: without a positive match the daemon answered anyway. At equal depth
+// the exception wins; a deeper positive rule brings the path back.
+func (s *mountState) localDecision(p string) (local, readOnly bool) {
+	depth, ro, ok := s.positiveFor(p)
+	if !ok {
+		return false, false
+	}
+	exc, excluded := s.exclusionDepth(p)
+	if excluded && exc >= depth {
+		return false, false
+	}
+	if excluded && s.anyReadOnly(p) {
+		ro = true
+	}
+	return true, ro
+}
+
+// hasExclusionBelow reports whether an exclusion can match a path strictly
+// below p. A host directory whose descendants include an ownership boundary
+// cannot be removed or renamed, and its listing must merge the daemon's
+// entries with the local ones.
+func (s *mountState) hasExclusionBelow(p string) bool {
+	if len(s.exclude) == 0 || !strings.HasPrefix(p, "/") {
+		return false
+	}
+	p = path.Clean(p)
+	for i := range s.exclude {
+		rule := &s.exclude[i]
+		if rule.Glob {
+			pat := paths.Pattern{Glob: rule.Path, Anchor: rule.Anchor, AnchorResolved: rule.AnchorResolved}
+			if pat.MayMatchBelow(p) {
+				return true
+			}
+			continue
+		}
+		if p == "/" {
+			if rule.Path != "/" {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(rule.Path, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // RefreshDynamicMatched installs any configured glob match for p and reports
 // whether a rule covered the path. It is cheap when no glob covers the path or
 // the tree is already present. The change affects later lookups; stale retained
@@ -561,6 +755,11 @@ func (s *mountState) RefreshDynamicMatched(p string) (bool, error) {
 		// A literal entry is never installed from the pattern: its tree was
 		// opened at allocation and keeps that inode. Without one, the rule it
 		// also happens to match does not get to create a second tree.
+		return true, nil
+	}
+	if depth, matched := s.exclusionDepth(prefix); matched && depth >= pathDepth(prefix) {
+		// A newly matched root the daemon owns must not be opened on this
+		// machine first: an exception applies before any tree is installed.
 		return true, nil
 	}
 	if err := s.installTree(prefix, anchor, anchorResolved, readOnly); err != nil {
@@ -647,10 +846,15 @@ func (s *mountState) route(filename string) route {
 	if mode, exists := s.synthetic[filename]; exists {
 		return route{kind: sourceSynthetic, attr: proto.Attr{Mode: mode}, readOnly: true}
 	}
-	for _, tree := range s.trees {
-		if filename == tree.prefix || strings.HasPrefix(filename, tree.prefix+"/") || tree.prefix == "/" {
-			relative := strings.TrimPrefix(strings.TrimPrefix(filename, tree.prefix), "/")
-			return route{kind: sourceHost, tree: tree, relative: path.Join(tree.relative, relative), readOnly: tree.readOnly}
+	// The deepest local tree is only a candidate: an exclusion can hand the
+	// name back to the daemon, while a deeper positive rule restores it.
+	local, readOnly := s.localDecision(filename)
+	if local {
+		for _, tree := range s.trees {
+			if filename == tree.prefix || strings.HasPrefix(filename, tree.prefix+"/") || tree.prefix == "/" {
+				relative := strings.TrimPrefix(strings.TrimPrefix(filename, tree.prefix), "/")
+				return route{kind: sourceHost, tree: tree, relative: path.Join(tree.relative, relative), readOnly: readOnly}
+			}
 		}
 	}
 	if target, exists := s.links[filename]; exists {
@@ -700,6 +904,10 @@ func (s *mountState) overlayView(p string, candidates []proto.DirEntry) overlayV
 		entries: make([]proto.DirEntry, 0, len(declared)),
 		shadow:  make(map[string]bool, len(declared)+len(candidates)),
 	}
+	candidatesPresent := make(map[string]bool, len(candidates))
+	for _, candidate := range candidates {
+		candidatesPresent[candidate.Name] = true
+	}
 	seen := make(map[string]bool, len(declared)+len(candidates))
 	addLocal := func(name string) {
 		if seen[name] {
@@ -748,6 +956,12 @@ func (s *mountState) overlayView(p string, candidates []proto.DirEntry) overlayV
 				continue
 			}
 			entry.Mode = attr.Mode
+		} else if r.kind == sourceUnion && candidatesPresent[entry.Name] {
+			// The daemon answers an excluded name itself; its entry carries
+			// the attributes of the owning side, so the structural union
+			// directory must not replace it.
+			seen[entry.Name] = true
+			continue
 		}
 		seen[entry.Name] = true
 		view.entries = append(view.entries, entry)
