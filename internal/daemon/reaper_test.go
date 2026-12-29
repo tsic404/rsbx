@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -61,6 +62,50 @@ func TestCancelledGroup__ReapsOrphanedGrandchild(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// A direct child's exit status belongs to exec.Cmd.Wait. A reap scan that
+// collects a registered child first turns that status into ECHILD, so the
+// scan must leave registered pids alone until Wait has collected them.
+func TestReapOrphans__SkipsRegisteredChildUntilWait(t *testing.T) {
+	reaper := newChildReaper()
+	cmd := exec.Command("/bin/sh", "-c", "exit 7")
+	if err := reaper.start(cmd); err != nil {
+		t.Fatalf("start command: %v", err)
+	}
+	pid := cmd.Process.Pid
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		state, ppid, err := processStateAndParent(pid)
+		if err == nil && ppid == os.Getpid() && state == "Z" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct child %d never became a zombie (state=%q ppid=%d err=%v)", pid, state, ppid, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	reaper.reapOrphans()
+
+	err := reaper.wait(cmd)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
+		t.Fatalf("wait after reap scan = %v, want exit status 7", err)
+	}
+	if directChildPids(reaper)[pid] {
+		t.Fatalf("pid %d still registered after wait", pid)
+	}
+}
+
+func directChildPids(reaper *childReaper) map[int]bool {
+	reaper.mu.Lock()
+	defer reaper.mu.Unlock()
+	pids := make(map[int]bool, len(reaper.direct))
+	for pid := range reaper.direct {
+		pids[pid] = true
+	}
+	return pids
 }
 
 // waitForChildOf returns the pid of a child of parent, waiting until one

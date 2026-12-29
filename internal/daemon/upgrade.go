@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -687,12 +688,19 @@ type candidateProbe struct {
 func probeCandidate(path string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, "-handover-probe").Output()
+	cmd := exec.CommandContext(ctx, path, "-handover-probe")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	err := defaultChildReaper.start(cmd)
+	if err != nil {
+		return "", fmt.Errorf("candidate %q is not a compatible rsbxd artifact: %v", path, err)
+	}
+	err = defaultChildReaper.wait(cmd)
 	if err != nil {
 		return "", fmt.Errorf("candidate %q is not a compatible rsbxd artifact: %v", path, err)
 	}
 	var probe candidateProbe
-	if err := json.Unmarshal(out, &probe); err != nil {
+	if err := json.Unmarshal(out.Bytes(), &probe); err != nil {
 		return "", fmt.Errorf("candidate %q is not a compatible rsbxd artifact: %v", path, err)
 	}
 	if probe.Protocol != HandoverProtocol {
@@ -884,7 +892,7 @@ func (l *lifecycle) spawnCandidate(a UpgradeAttempt) (*exec.Cmd, <-chan struct{}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	l.lockFileMu.Lock()
-	err = cmd.Start()
+	err = defaultChildReaper.start(cmd)
 	l.lockFileMu.Unlock()
 	if err != nil {
 		childFile.Close()
@@ -896,7 +904,7 @@ func (l *lifecycle) spawnCandidate(a UpgradeAttempt) (*exec.Cmd, <-chan struct{}
 	if err := sendHandoffFD(parentEnd, l.ln.rawFD()); err != nil {
 		unix.Close(parentEnd)
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		_ = defaultChildReaper.wait(cmd)
 		exW.Close()
 		return nil, nil, fmt.Errorf("send listener to candidate: %w", err)
 	}
@@ -908,7 +916,7 @@ func (l *lifecycle) spawnCandidate(a UpgradeAttempt) (*exec.Cmd, <-chan struct{}
 	l.candMu.Unlock()
 	exited := make(chan struct{})
 	go func() {
-		_ = cmd.Wait()
+		_ = defaultChildReaper.wait(cmd)
 		close(exited)
 	}()
 	return cmd, exited, nil
