@@ -1346,6 +1346,120 @@ func TestUpgrade__CandidateExitsBeforeReadyRevokesAndOldSessionContinues(t *test
 	}
 }
 
+// The daemon's reaper must not collect the handover probe: its exit status and
+// output belong to exec.Cmd.Wait in probeCandidate.
+func TestProbeCandidate__RegistersDirectChildUntilWait(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "probe.pid")
+	gate := filepath.Join(dir, "probe.gate")
+	t.Setenv("RSBX_TEST_PROBE_PIDFILE", pidFile)
+	t.Setenv("RSBX_TEST_PROBE_GATE", gate)
+	candidate := filepath.Join(dir, "probe.sh")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"-handover-probe\" ]; then\n" +
+		"  echo $$ > \"$RSBX_TEST_PROBE_PIDFILE\"\n" +
+		"  while [ ! -f \"$RSBX_TEST_PROBE_GATE\" ]; do sleep 0.01; done\n" +
+		"  echo '{\"protocol\":1,\"version\":\"probe-gated\"}'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(candidate, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reaper := newChildReaper()
+	orig := defaultChildReaper
+	defaultChildReaper = reaper
+	type probeResult struct {
+		version string
+		err     error
+	}
+	done := make(chan probeResult, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		_ = os.WriteFile(gate, nil, 0o600)
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Errorf("probeCandidate did not return during cleanup")
+		}
+		defaultChildReaper = orig
+	})
+	go func() {
+		version, err := probeCandidate(candidate)
+		done <- probeResult{version, err}
+		close(finished)
+	}()
+
+	pid := waitPIDFile(t, pidFile)
+	waitDirectChild(t, reaper, pid, true, "probe child")
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case res := <-done:
+		if res.err != nil || res.version != "probe-gated" {
+			t.Fatalf("probeCandidate = %q, %v, want version probe-gated", res.version, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("probeCandidate did not return after the child was released")
+	}
+	waitDirectChild(t, reaper, pid, false, "probe child")
+}
+
+// The upgrade candidate outlives its start call, so it must stay registered as
+// a direct child until its wait goroutine collects the exit status.
+func TestSpawnCandidate__RegistersDirectChildUntilExit(t *testing.T) {
+	reaper := newChildReaper()
+	orig := defaultChildReaper
+	defaultChildReaper = reaper
+	t.Cleanup(func() { defaultChildReaper = orig })
+	l, _ := startUpgradeTestLifecycle(t, UnixOptions{Deadline: 3 * time.Second})
+
+	if _, err := l.startUpgrade(upgradeTestCandidate(t, "sleep")); err != nil {
+		t.Fatal(err)
+	}
+	candProc := waitStartedCandidate(t, l)
+	waitDirectChild(t, reaper, candProc.Pid, true, "candidate")
+	if err := candProc.Kill(); err != nil {
+		t.Fatalf("kill candidate: %v", err)
+	}
+	waitDirectChild(t, reaper, candProc.Pid, false, "candidate")
+	waitProcessGone(t, candProc.Pid, "candidate")
+}
+
+func waitPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if convErr == nil && pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pid file %s never held a pid (last err %v)", path, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitDirectChild(t *testing.T, reaper *childReaper, pid int, want bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if directChildPids(reaper)[pid] == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s pid %d registered = %v, want %v", what, pid, !want, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestUpgrade__DeadlineCrossedWhileWaitingForRecordLockRevokesAndOldKeepsAccepting(t *testing.T) {
 	lockHeld := make(chan *os.File, 1)
 	var held *os.File
