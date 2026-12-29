@@ -7,6 +7,9 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/hanwen/go-fuse/v2/fs"
+
+	"rsbx/internal/fsremote"
 	"rsbx/internal/proto"
 )
 
@@ -104,5 +107,93 @@ func TestLocalTreeEmptyComponents__AreSkipped(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(base, "dir")); err != nil || !fi.IsDir() {
 		t.Fatalf("ensureParent did not create dir: %v", err)
+	}
+}
+
+// A child filed from a directory listing must carry the identity a fresh lookup
+// gives its path. Union directories are answered from the view's structural
+// source; filing the daemon's answer as a plain remote child gives the path a
+// second generation, and the kernel drops an inode whose generation changed.
+// Any mount the launcher placed on that inode or below it is detached with it,
+// so an allowlisted program under such a path would resolve to the host file
+// instead of its snapshot and be sent to the daemon.
+func TestListingPrefillUnderUnionDirectories__KeepsLookupIdentity(t *testing.T) {
+	srv := fsremote.NewServer()
+	t.Cleanup(func() { srv.Close() })
+	base := t.TempDir()
+	dataPath := filepath.Join(base, "data")
+	if err := os.MkdirAll(dataPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(base, "link")
+	if err := os.Symlink("elsewhere", linkPath); err != nil {
+		t.Fatal(err)
+	}
+	asset := covWriteHost(t, base, "bin/omp", []byte("x"), 0o755)
+	root := covRoot(t, &Layout{
+		ExecPaths: []string{asset},
+		LocalExec: func(string) bool { return true },
+		HostDirs:  map[string]bool{dataPath: true, linkPath: true},
+	}, fsRemote{s: srv})
+
+	// /tmp is an ancestor of the asset, so the view answers it as a union
+	// directory. /link is declared as a directory in the view while the daemon
+	// has a symlink there; the view keeps its directory placeholder for it.
+	tmpNode, tmpOut := covLookup(t, root, "/tmp")
+	dataNode, dataOut := covLookup(t, root, dataPath)
+	linkNode, linkOut := covLookup(t, root, linkPath)
+	tmpIdentity, dataIdentity, linkIdentity := tmpNode.StableAttr(), dataNode.StableAttr(), linkNode.StableAttr()
+	if kind(linkIdentity.Mode) != proto.SIFDIR {
+		t.Fatalf("a structural ancestor without a daemon directory got mode %#o", linkIdentity.Mode)
+	}
+	want := uint64(sourceUnion)*2 + 2
+	for name, id := range map[string]fs.StableAttr{"ancestor": tmpIdentity, "directory": dataIdentity, "placeholder": linkIdentity} {
+		if id.Gen != want {
+			t.Fatalf("union %s has generation %d, want %d", name, id.Gen, want)
+		}
+	}
+
+	list := func(node *Node) {
+		f, _, errno := node.OpendirHandle(context.Background(), uint32(os.O_RDONLY))
+		if errno != 0 {
+			t.Fatalf("opendir %s: %v", node.currentPath(), errno)
+		}
+		h := f.(*handle)
+		defer h.Release(context.Background())
+		if errno := h.loadEntries(); errno != 0 {
+			t.Fatalf("load entries of %s: %v", node.currentPath(), errno)
+		}
+	}
+	list(root)
+	baseNode, _ := covLookup(t, root, base)
+	list(baseNode)
+
+	state := root.state
+	state.cacheMu.Lock()
+	tmpPrefilled := state.resolved["/tmp"].prefilled
+	dataPrefilled := state.resolved[dataPath].prefilled
+	linkPrefilled := state.resolved[linkPath].prefilled
+	state.cacheMu.Unlock()
+	if !tmpPrefilled || !dataPrefilled || !linkPrefilled {
+		t.Fatalf("the listings did not file their union children: tmp=%v data=%v link=%v", tmpPrefilled, dataPrefilled, linkPrefilled)
+	}
+
+	for _, c := range []struct {
+		path string
+		node *Node
+		id   fs.StableAttr
+		ino  uint64
+	}{
+		{"/tmp", tmpNode, tmpIdentity, tmpOut.Attr.Ino},
+		{dataPath, dataNode, dataIdentity, dataOut.Attr.Ino},
+		{linkPath, linkNode, linkIdentity, linkOut.Attr.Ino},
+	} {
+		again, againOut := covLookup(t, root, c.path)
+		if again != c.node || again.StableAttr() != c.id {
+			t.Fatalf("listing changed the inode of %s: %+v -> %+v", c.path, c.id, again.StableAttr())
+		}
+		if againOut.Attr.Ino != c.ino {
+			t.Fatalf("listing changed the ino of %s: %d -> %d", c.path, c.ino, againOut.Attr.Ino)
+		}
 	}
 }
