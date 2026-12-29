@@ -72,6 +72,9 @@ COPY config.example.toml /etc/rsbx/config.toml
 ENV PATH=/usr/local/bin:$PATH
 
 RUN useradd --create-home --uid 1000 --shell /bin/bash rsbx
+# fusermount3 aborts when it cannot read /etc/mtab; force the link so the
+# unprivileged user can mount without depending on the base image's contents.
+RUN ln -sf /proc/mounts /etc/mtab
 USER rsbx
 WORKDIR /home/rsbx
 
