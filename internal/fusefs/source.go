@@ -1152,7 +1152,7 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 	kept := ents
 	type candidate struct {
 		name string
-		attr proto.Attr
+		src  backing
 	}
 	var candidates []candidate
 	if at != "" {
@@ -1174,12 +1174,22 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 			// asset or a mount point keeps its own source. Filing the daemon's
 			// answer for such a name would answer the next lookup with remote
 			// attributes before the route is consulted.
-			switch s.route(child).kind {
+			r := s.route(child)
+			switch r.kind {
 			case sourceRemote, sourceUnion:
 			default:
 				continue
 			}
-			candidates = append(candidates, candidate{name: child, attr: entry.Attr})
+			attr := entry.Attr
+			if r.kind == sourceUnion && kind(attr.Mode) != proto.SIFDIR {
+				// A structural ancestor need not be a directory on the daemon
+				// side. A fresh lookup keeps the view's placeholder for it, so a
+				// prefilled answer carrying the daemon's type would give the same
+				// path a second identity. The kernel then drops the cached inode,
+				// which also detaches any mount the launcher placed below it.
+				attr = r.attr
+			}
+			candidates = append(candidates, candidate{name: child, src: backing{kind: r.kind, attr: attr, readOnly: r.readOnly}})
 		}
 	}
 	s.cacheMu.Lock()
@@ -1202,7 +1212,7 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 			continue
 		}
 		s.resolved[entry.name] = retainedResult{
-			src:       backing{kind: sourceRemote, attr: entry.attr},
+			src:       entry.src,
 			until:     until,
 			seq:       sent.seq,
 			parent:    id,
