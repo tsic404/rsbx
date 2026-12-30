@@ -303,6 +303,38 @@ func TestStatfs__ConsecutiveQueriesReflectDaemonCapacityWithoutCaching(t *testin
 	}
 }
 
+func TestStatfs__ResolverPathReportsLocalFilesystem(t *testing.T) {
+	_, hosts, resolv := resolverFixture(t)
+	mustHostFile(t, hosts, "127.0.0.1 localhost\n", 0o600)
+	lay := resolverLayout(t, nil, nil, []string{hosts, resolv})
+	root, mapped := sourceRoot(t, lay)
+	fake := &statfsRemote{mappedRemote: mapped, stats: proto.Statfs{
+		Bsize: 111, Frsize: 222, Blocks: 1 << 60, Bfree: 1, Bavail: 1, Files: 1, Ffree: 1, Namelen: 7,
+	}}
+	root.lay.Remote = fake
+	node, _ := lookupNode(t, root, hosts)
+	requireBacking(t, node, hosts, sourceResolver, true)
+
+	var out fuse.StatfsOut
+	if errno := node.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs resolver path: %v", errno)
+	}
+	assertStatfsOut(t, &out, hostStatfs(t, hosts), hosts)
+	if got := fake.queryCount(); got != 0 {
+		t.Fatalf("resolver capacity queries = %d, want 0", got)
+	}
+
+	if err := os.Remove(hosts); err != nil {
+		t.Fatal(err)
+	}
+	if errno := node.Statfs(context.Background(), &out); errno != syscall.ENOENT {
+		t.Fatalf("statfs removed resolver path = %v, want ENOENT", errno)
+	}
+	if got := fake.queryCount(); got != 0 {
+		t.Fatalf("missing resolver capacity queries = %d, want 0", got)
+	}
+}
+
 func TestStatfs__OpenHandleKeepsSourceWhenPathBecomesLocal(t *testing.T) {
 	dataPath := filepath.Join(t.TempDir(), "project", "data")
 	root, mapped := sourceRoot(t, &Layout{})

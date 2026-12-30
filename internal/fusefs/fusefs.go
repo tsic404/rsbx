@@ -498,6 +498,16 @@ func (n *Node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 		fillStatfsOut(out, st)
 		return 0
 	}
+	if n.src.kind == sourceResolver {
+		// Resolver paths are local files the client owns, so their capacity is
+		// the local filesystem's, not the daemon's.
+		st, err := statfsPath(p)
+		if err != nil {
+			return errnoFromErr(err)
+		}
+		fillStatfsOut(out, st)
+		return 0
+	}
 	// Synthetic session facilities and structural sandbox links have no
 	// source filesystem on either side; refusing is honest and never invents
 	// zero capacity.
