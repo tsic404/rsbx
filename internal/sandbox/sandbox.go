@@ -191,6 +191,10 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 	if err := cfg.RemoteCache.Validate(); err != nil {
 		return nil, err
 	}
+	localPolicy := mergePaths(local, machine)
+	if cfg.Local.LocalizeResolver {
+		localPolicy = localPolicy.WithResolvers(paths.DefaultResolverPaths())
+	}
 	p := &Plan{
 		Cfg:          cfg,
 		Mount:        cfg.Sandbox.Mount,
@@ -198,7 +202,7 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 		Trampoline:   tramp,
 		Guard:        guard,
 		Target:       target,
-		Local:        mergePaths(local, machine),
+		Local:        localPolicy,
 		Excludes:     excludes,
 		Exec:         pol,
 		reverseAllow: reverseAllow,
@@ -437,12 +441,13 @@ func (p *Plan) Layout() *fusefs.Layout {
 		}
 	}
 	return &fusefs.Layout{
-		Remote:       p.Remote,
-		Local:        p.Local,
-		GlobRoots:    p.Local.GlobRoots(),
-		LocalExec:    p.Exec.IsAliasTarget,
-		ExecPaths:    p.Exec.ExecPaths(),
-		RuntimePaths: p.Exec.RuntimePaths(),
+		Remote:        p.Remote,
+		Local:         p.Local,
+		ResolverPaths: p.Local.Resolvers(),
+		GlobRoots:     p.Local.GlobRoots(),
+		LocalExec:     p.Exec.IsAliasTarget,
+		ExecPaths:     p.Exec.ExecPaths(),
+		RuntimePaths:  p.Exec.RuntimePaths(),
 		// No SystemLinks: the merged-usr symlinks belong to the daemon's
 		// tree, and inventing them here would hand the sandbox a host /lib
 		// that the policy never granted.

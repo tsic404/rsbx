@@ -124,6 +124,13 @@ empty: outside an explicit local tree, ordinary filesystem answers come from
 the daemon. Exact selected programs and their verified runtime dependencies
 are read-only host exceptions.
 
+`/etc/hosts` and `/etc/resolv.conf` are read-only local exceptions by default,
+so name resolution inside the sandbox matches your shell rather than the
+daemon's `/etc`. They follow the same longest-prefix and exclusion rules as
+other local paths; set `local.localize_resolver = false` to leave both files to
+the daemon. A symlink at either resolver entry is followed on this machine and
+presented as a read-only regular file.
+
 The two lists are independent, and that is the point: a local program reads
 both the local trees and (through the sandbox filesystem) the daemon tree,
 while a program running on the daemon only ever sees the native remote tree.
@@ -489,7 +496,8 @@ get the seed's bytes and modes, while files the agent already wrote stay.
 Symlinks in the seed are copied as links and never followed.
 
 That channel carries the workspace's own material only. A seed or workspace
-path that overlaps `local.paths` or `local.read_only_paths` is refused: those
+path that overlaps `local.paths`, `local.read_only_paths` or the implicit
+resolver files is refused: those
 trees are this machine's private configuration, they are never sent to the
 daemon, and no failed remote read is answered from a local copy.
 

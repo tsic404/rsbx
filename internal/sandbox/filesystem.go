@@ -481,6 +481,9 @@ func (p *Plan) refreshSessionPaths() error {
 		return fmt.Errorf("local.exclude_paths: %w", err)
 	}
 	p.Local = p.Local.With(writable).With(readOnly).WithResolvedAnchors()
+	if p.Cfg.Local.LocalizeResolver {
+		p.Local = p.Local.WithResolvers(paths.DefaultResolverPaths())
+	}
 	p.Excludes = excludes
 	if p.Workspace == nil {
 		return nil

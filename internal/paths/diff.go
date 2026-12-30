@@ -33,7 +33,12 @@ func (s *Set) With(other *Set) *Set {
 		out = append(out, byPrefix[prefix])
 	}
 	sortRules(out)
-	return &Set{rules: out, patterns: mergePatterns(s.patterns, other.patterns), warnings: appendWarnings(append([]string(nil), s.warnings...), other.warnings)}
+	return &Set{
+		rules:     out,
+		patterns:  mergePatterns(s.patterns, other.patterns),
+		resolvers: mergeResolvers(s.resolvers, other.resolvers),
+		warnings:  appendWarnings(append([]string(nil), s.warnings...), other.warnings),
+	}
 }
 
 // mergeRule folds two declarations of the same prefix. Read-only wins, so a

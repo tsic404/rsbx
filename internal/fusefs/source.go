@@ -26,6 +26,7 @@ const (
 	sourceUnion
 	sourceSynthetic
 	sourceLink
+	sourceResolver
 )
 
 // backing is chosen by Lookup, never by Getattr or Open. Exact assets pin their
@@ -104,10 +105,15 @@ type mountState struct {
 	directories map[string]bool
 	synthetic   map[string]uint32
 	links       map[string]string
-	children    map[string][]proto.DirEntry
-	err         error
-	dynamic     []DynamicPattern
-	noRefresh   bool
+	resolvers   map[string]bool
+	// activeResolvers are the implicit resolver files that the current rules
+	// adjudicate to this machine. They exist as view entries and structural
+	// ancestors, even when the client file is currently missing.
+	activeResolvers map[string]bool
+	children        map[string][]proto.DirEntry
+	err             error
+	dynamic         []DynamicPattern
+	noRefresh       bool
 	// beforeReservedClassify pauses a refresh between reading the reserved
 	// state and classifying the root so tests can interleave an inclusion.
 	beforeReservedClassify func()
@@ -173,6 +179,9 @@ type positiveRule struct {
 	prefix   string
 	depth    int
 	readOnly bool
+	// exact marks a single-file resolver rule. It claims only its own path,
+	// never a subtree.
+	exact bool
 }
 
 // dirFact is an inode identity and the request that confirmed it.
@@ -222,6 +231,7 @@ func newMountState(l *Layout) *mountState {
 		directories: map[string]bool{"/": true}, synthetic: map[string]uint32{},
 		protected: map[[2]uint64]bool{},
 		links:     map[string]string{}, children: map[string][]proto.DirEntry{},
+		resolvers: map[string]bool{}, activeResolvers: map[string]bool{},
 		resolved: map[string]retainedResult{},
 		listings: map[dirID]retainedListing{},
 		dirIDs:   map[string]dirFact{},
@@ -253,6 +263,28 @@ func newMountState(l *Layout) *mountState {
 		}
 	}
 	s.noRefresh = l.DisableDynamicRefresh
+	var resolverList []string
+	addResolver := func(filename string) {
+		if !path.IsAbs(filename) {
+			s.setError(fmt.Errorf("resolver path %q is not absolute", filename))
+			return
+		}
+		filename = path.Clean(filename)
+		if s.resolvers[filename] {
+			return
+		}
+		s.resolvers[filename] = true
+		s.positive = append(s.positive, positiveRule{prefix: filename, depth: pathDepth(filename), readOnly: true, exact: true})
+		resolverList = append(resolverList, filename)
+	}
+	for _, filename := range l.ResolverPaths {
+		addResolver(filename)
+	}
+	if resolverLocal, ok := l.Local.(interface{ Resolvers() []string }); ok {
+		for _, filename := range resolverLocal.Resolvers() {
+			addResolver(filename)
+		}
+	}
 	if l.Local != nil {
 		for _, prefix := range l.Local.Roots() {
 			if !path.IsAbs(prefix) {
@@ -304,6 +336,12 @@ func newMountState(l *Layout) *mountState {
 			s.addAncestors(prefix)
 		}
 		sort.Slice(s.trees, func(i, j int) bool { return len(s.trees[i].prefix) > len(s.trees[j].prefix) })
+	}
+	for _, filename := range resolverList {
+		if local, _ := s.localDecision(filename); local {
+			s.activeResolvers[filename] = true
+			s.addAncestors(filename)
+		}
 	}
 	for group, filenames := range [][]string{l.ExecPaths, l.RuntimePaths} {
 		for _, filename := range filenames {
@@ -840,10 +878,14 @@ func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
 	}
 	for i := range s.positive {
 		rule := &s.positive[i]
-		if s.ignored[rule.prefix] {
+		if !rule.exact && s.ignored[rule.prefix] {
 			continue
 		}
-		if !coversPath(rule.prefix, p) {
+		if rule.exact {
+			if p != rule.prefix {
+				continue
+			}
+		} else if !coversPath(rule.prefix, p) {
 			continue
 		}
 		if !ok || rule.depth > depth {
@@ -870,7 +912,20 @@ func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
 // to this machine stays read-only when a read-only declaration covers it.
 func (s *mountState) anyReadOnly(p string) bool {
 	for i := range s.positive {
-		if s.positive[i].readOnly && !s.ignored[s.positive[i].prefix] && coversPath(s.positive[i].prefix, p) {
+		rule := &s.positive[i]
+		if !rule.readOnly {
+			continue
+		}
+		if !rule.exact && s.ignored[rule.prefix] {
+			continue
+		}
+		if rule.exact {
+			if p == rule.prefix {
+				return true
+			}
+			continue
+		}
+		if coversPath(rule.prefix, p) {
 			return true
 		}
 	}
@@ -938,6 +993,23 @@ func (s *mountState) hasExclusionBelow(p string) bool {
 			continue
 		}
 		if strings.HasPrefix(rule.Path, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasResolverBelow reports whether an active implicit resolver file lives
+// strictly below p. Like an exclusion, such a file makes p a structural
+// ancestor whose contents the view arbitrates per child, so p cannot be
+// removed, renamed or replaced as a unit.
+func (s *mountState) hasResolverBelow(p string) bool {
+	p = path.Clean(p)
+	for filename := range s.activeResolvers {
+		if p == "/" {
+			return true
+		}
+		if strings.HasPrefix(filename, p+"/") {
 			return true
 		}
 	}
@@ -1062,6 +1134,9 @@ func (s *mountState) compileChildren() {
 	for filename, mode := range s.synthetic {
 		add(filename, mode)
 	}
+	for filename := range s.activeResolvers {
+		add(filename, proto.SIFREG|0o444)
+	}
 	for parent, names := range entries {
 		children := make([]proto.DirEntry, 0, len(names))
 		for name, mode := range names {
@@ -1080,6 +1155,9 @@ func (s *mountState) route(filename string) route {
 	}
 	if mode, exists := s.synthetic[filename]; exists {
 		return route{kind: sourceSynthetic, attr: proto.Attr{Mode: mode}, readOnly: true}
+	}
+	if s.activeResolvers[filename] {
+		return route{kind: sourceResolver, readOnly: true}
 	}
 	// The deepest local tree is only a candidate: an exclusion can hand the
 	// name back to the daemon, while a deeper positive rule restores it.
@@ -1185,7 +1263,18 @@ func (s *mountState) overlayView(p string, candidates []proto.DirEntry) overlayV
 		if ignoredDynamic && r.kind == sourceRemote {
 			continue
 		}
-		if r.kind == sourceHost && r.tree != nil {
+		if r.kind == sourceResolver {
+			// The client-side resolver file is authoritative for its own name.
+			// Its target is resolved fresh, and a missing or unresolvable entry
+			// is shadowed rather than falling back to the daemon's name.
+			view.shadow[entry.Name] = true
+			seen[entry.Name] = true
+			attr, errno := resolverStat(child)
+			if errno != 0 {
+				continue
+			}
+			entry.Mode = attr.Mode
+		} else if r.kind == sourceHost && r.tree != nil {
 			// Only a host-tree entry can appear or disappear during a mount.
 			// Exact assets are compiled once and keep their snapshotted mode,
 			// so statting every one of them on each listing would buy nothing.
@@ -1246,6 +1335,23 @@ func (s *mountState) isDirectory(p string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.directories[p]
+}
+
+// resolverStat resolves an implicit resolver file on this machine. The entry
+// itself anchors the lookup: a symlink is followed through its full client
+// chain (relative targets against the client directory, absolute targets
+// against the client root) and the target path is not re-adjudicated by the
+// mount's ownership rules. The result is presented as a read-only regular
+// file, so lstat reports the target rather than the link.
+func resolverStat(filename string) (proto.Attr, syscall.Errno) {
+	fi, err := os.Stat(filename)
+	if err != nil {
+		return proto.Attr{}, errnoFromErr(err)
+	}
+	attr := hostAttr(fi)
+	attr.Mode = proto.SIFREG | attr.Mode&0o7777
+	attr.Nlink = 1
+	return attr, 0
 }
 
 // freshness is the generation a daemon request was sent in. A result may be

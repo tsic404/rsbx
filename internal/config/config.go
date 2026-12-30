@@ -116,6 +116,10 @@ type Local struct {
 	// them. They carve names out of Paths and ReadOnlyPaths without changing
 	// what the local trees declare for validation.
 	ExcludePaths []string `json:"exclude_paths"`
+	// LocalizeResolver makes /etc/hosts and /etc/resolv.conf implicit local
+	// read-only paths. It defaults to true so a container's resolver files win
+	// over the daemon host's; false restores the old source rules.
+	LocalizeResolver bool `json:"localize_resolver"`
 	// Entry is the shell started inside the sandbox.
 	Entry string `json:"entry"`
 }
@@ -145,8 +149,9 @@ func Default() *Config {
 			// shell runs here implicitly and every other command runs on the
 			// daemon; no host /usr/bin tree or library directory is pulled
 			// in implicitly.
-			Allow: []string{},
-			Entry: "/bin/sh",
+			Allow:            []string{},
+			LocalizeResolver: true,
+			Entry:            "/bin/sh",
 		},
 		Sandbox: Sandbox{
 			Mount:       filepath.Join(home, ".rsbx", "sandbox"),
@@ -305,6 +310,13 @@ func assign(cfg *Config, table, key, raw string) error {
 			return list(&cfg.Local.ReadOnlyPaths)
 		case "exclude_paths":
 			return list(&cfg.Local.ExcludePaths)
+		case "localize_resolver":
+			value, err := parseBool(raw)
+			if err != nil {
+				return fmt.Errorf("local.localize_resolver %q: %w", strings.TrimSpace(raw), err)
+			}
+			cfg.Local.LocalizeResolver = value
+			return nil
 		case "entry":
 			return str(&cfg.Local.Entry)
 		}
