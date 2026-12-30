@@ -238,7 +238,15 @@ func (p *Plan) UseSession(token string) {
 // fails deep inside the sandbox. Each entry is a warning, never a refusal:
 // some sessions deliberately keep an allowlisted program local-only.
 func (p *Plan) StartupDiagnostics(ctx context.Context) []string {
-	var out []string
+	// Without a workspace, allocation is the last phase that expands globs.
+	// Expanding before reading warnings makes diagnostics describe the final
+	// tree set the mount will use instead of the startup snapshot.
+	if p.Cfg != nil && p.Workspace == nil && !p.sessionPathsReady {
+		if err := p.refreshSessionPaths(); err == nil {
+			p.sessionPathsReady = true
+		}
+	}
+	out := p.Local.Warnings()
 	if p.Exec == nil {
 		return out
 	}
@@ -443,6 +451,9 @@ func (p *Plan) Layout() *fusefs.Layout {
 		HostDirs:        hostDirs,
 		ExcludePatterns: excludeLayoutPatterns(p.Excludes),
 		RemoteCache:     remoteCachePolicy(p.Cfg.RemoteCache),
+		Warn: func(message string) {
+			fmt.Fprintf(os.Stderr, "rsbx: %s\n", message)
+		},
 	}
 }
 

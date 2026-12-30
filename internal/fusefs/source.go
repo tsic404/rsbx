@@ -45,8 +45,36 @@ type localTree struct {
 	fd       *os.File
 	relative string
 	readOnly bool
+	dynamic  bool
+	ignored  bool
+	stateMu  sync.Mutex
+	state    treeLifecycle
 	err      error
 }
+
+type treeLifecycle uint8
+
+const (
+	treeIncluded treeLifecycle = iota
+	treeReserved
+	treeDiscarded
+)
+
+type treeDiscardOutcome uint8
+
+const (
+	discardIncluded treeDiscardOutcome = iota
+	discardNow
+	discardAlready
+)
+
+type reservedRootState uint8
+
+const (
+	reservedRootMissing reservedRootState = iota
+	reservedRootDirectory
+	reservedRootIgnored
+)
 
 type asset struct {
 	host *hostObject
@@ -80,6 +108,12 @@ type mountState struct {
 	err         error
 	dynamic     []DynamicPattern
 	noRefresh   bool
+	// beforeReservedClassify pauses a refresh between reading the reserved
+	// state and classifying the root so tests can interleave an inclusion.
+	beforeReservedClassify func()
+	// beforeInstallTree pauses a refresh before opening a tree so tests can
+	// interleave a first installation that publishes the same prefix.
+	beforeInstallTree func()
 	// exclude holds local.exclude_paths rules. A path matched by one at or
 	// above the deepest positive rule's depth is answered by the daemon.
 	exclude []ExcludePattern
@@ -96,6 +130,12 @@ type mountState struct {
 	// they were validated against and never become dynamic through a glob that
 	// happens to cover them.
 	exactRoots map[string]bool
+	// ignored records glob prefixes whose current match is not a directory.
+	// They are excluded from rule precedence until a real directory appears.
+	ignored map[string]bool
+	warn    func(string)
+	warned  map[string]bool
+	retired []*os.File
 
 	// retained holds results the view may answer without the daemon: one entry
 	// per sandbox path, and one listing per enumerated directory. Both are read
@@ -185,6 +225,9 @@ func newMountState(l *Layout) *mountState {
 		resolved: map[string]retainedResult{},
 		listings: map[dirID]retainedListing{},
 		dirIDs:   map[string]dirFact{},
+		warn:     l.Warn,
+		warned:   map[string]bool{},
+		ignored:  map[string]bool{},
 	}
 	s.dynamic = append([]DynamicPattern(nil), l.DynamicLocal...)
 	if content, err := compileRemoteCache(l.RemoteCache); err != nil {
@@ -247,6 +290,14 @@ func newMountState(l *Layout) *mountState {
 				tree = openDynamicTree(prefix, anchor, anchorResolved, readOnly)
 			} else {
 				tree = openLocalTree(prefix, readOnly)
+			}
+			if tree.ignored {
+				s.markIgnored(prefix)
+				s.reportIgnoredRoot(prefix)
+				if tree.fd != nil {
+					_ = tree.fd.Close()
+				}
+				continue
 			}
 			s.trees = append(s.trees, tree)
 			s.setError(tree.err)
@@ -341,6 +392,110 @@ func (s *mountState) hasTree(prefix string) bool {
 	return false
 }
 
+func (s *mountState) treeFor(prefix string) (*localTree, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.trees {
+		if s.trees[i].prefix == prefix {
+			return s.trees[i], true
+		}
+	}
+	return nil, false
+}
+
+func (s *mountState) markIgnored(prefix string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.markIgnoredLocked(prefix)
+}
+
+func (s *mountState) markIgnoredLocked(prefix string) {
+	if s.ignored == nil {
+		s.ignored = map[string]bool{}
+	}
+	s.ignored[prefix] = true
+}
+
+func (s *mountState) discardReservedTree(tree *localTree, prefix string) treeDiscardOutcome {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.discardReservedTreeLocked(tree, prefix)
+}
+
+func (s *mountState) discardReservedTreeLocked(tree *localTree, prefix string) treeDiscardOutcome {
+	outcome := tree.discardReserved()
+	if outcome != discardNow {
+		return outcome
+	}
+	s.markIgnoredLocked(prefix)
+	for i := range s.trees {
+		if s.trees[i] != tree {
+			continue
+		}
+		s.trees = append(s.trees[:i], s.trees[i+1:]...)
+		if tree.fd != nil {
+			s.retired = append(s.retired, tree.fd)
+		}
+		s.compileChildren()
+		break
+	}
+	return outcome
+}
+
+func (s *mountState) dropPrefixCache(prefix string) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	for name := range s.resolved {
+		if name == prefix || strings.HasPrefix(name, prefix+"/") {
+			delete(s.resolved, name)
+		}
+	}
+	for name := range s.dirIDs {
+		if name == prefix || strings.HasPrefix(name, prefix+"/") {
+			delete(s.dirIDs, name)
+		}
+	}
+	for id, held := range s.listings {
+		if held.at == prefix || strings.HasPrefix(held.at, prefix+"/") {
+			delete(s.listings, id)
+		}
+	}
+}
+
+// commitIgnoredTree publishes a non-directory glob match only when no tree for
+// the prefix has been published. A refresh that opened the root after another
+// refresh already included it must not mark the prefix ignored or warn.
+func (s *mountState) commitIgnoredTree(tree *localTree) (bool, error) {
+	prefix := tree.prefix
+	s.mu.Lock()
+	var existing *localTree
+	for _, published := range s.trees {
+		if published.prefix == prefix {
+			existing = published
+			break
+		}
+	}
+	if existing == nil {
+		s.markIgnoredLocked(prefix)
+		s.mu.Unlock()
+		s.reportIgnoredRoot(prefix)
+		return false, nil
+	}
+	reservation := existing.reservation()
+	if reservation != treeReserved {
+		s.mu.Unlock()
+		return reservation == treeIncluded, nil
+	}
+	outcome := s.discardReservedTreeLocked(existing, prefix)
+	s.mu.Unlock()
+	if outcome != discardNow {
+		return outcome == discardIncluded, nil
+	}
+	s.dropPrefixCache(prefix)
+	s.reportIgnoredRoot(prefix)
+	return false, nil
+}
+
 // installTree adds one local tree pinned from the pattern's authorized anchor.
 // It creates nothing: a lookup of a missing dynamic root must report ENOENT and
 // leave both machines untouched, and the first explicit mkdir must be the
@@ -372,10 +527,10 @@ func (s *mountState) hasTree(prefix string) bool {
 // or on whether a symlink may redirect it.
 func openDynamicTree(prefix, anchor, anchorResolved string, readOnly bool) *localTree {
 	if !path.IsAbs(prefix) {
-		return &localTree{prefix: prefix, readOnly: readOnly, err: fmt.Errorf("local tree %q is not absolute", prefix)}
+		return &localTree{prefix: prefix, readOnly: readOnly, dynamic: true, err: fmt.Errorf("local tree %q is not absolute", prefix)}
 	}
 	prefix = path.Clean(prefix)
-	tree := &localTree{prefix: prefix, readOnly: readOnly}
+	tree := &localTree{prefix: prefix, readOnly: readOnly, dynamic: true}
 	if !path.IsAbs(anchor) {
 		tree.err = fmt.Errorf("local tree %q has no absolute anchor", prefix)
 		return tree
@@ -416,10 +571,16 @@ func openDynamicTree(prefix, anchor, anchorResolved string, readOnly bool) *loca
 	return openLocalTreeRelative(realAnchor, anchorTail, prefix, readOnly)
 }
 
-func (s *mountState) installTree(prefix, anchor, anchorResolved string, readOnly bool) error {
+func (s *mountState) installTree(prefix, anchor, anchorResolved string, readOnly bool) (bool, error) {
+	if s.beforeInstallTree != nil {
+		s.beforeInstallTree()
+	}
 	tree := openDynamicTree(prefix, anchor, anchorResolved, readOnly)
+	if tree.ignored {
+		return s.commitIgnoredTree(tree)
+	}
 	if tree.err != nil {
-		return tree.err
+		return false, tree.err
 	}
 	prefix = tree.prefix
 
@@ -430,14 +591,45 @@ func (s *mountState) installTree(prefix, anchor, anchorResolved string, readOnly
 			if tree.fd != nil {
 				_ = tree.fd.Close()
 			}
-			return nil
+			delete(s.ignored, prefix)
+			return true, nil
 		}
 	}
 	s.trees = append(s.trees, tree)
+	delete(s.ignored, prefix)
 	s.addAncestors(prefix)
 	sort.Slice(s.trees, func(i, j int) bool { return len(s.trees[i].prefix) > len(s.trees[j].prefix) })
 	s.compileChildren()
-	return nil
+	return true, nil
+}
+
+// reportIgnoredRoot emits one warning per rule and matched path. A later
+// lookup of the same non-directory re-evaluates the rule but must not repeat
+// the diagnostic on every path access.
+func (s *mountState) reportIgnoredRoot(prefix string) {
+	if s.warn == nil {
+		return
+	}
+	var fresh []string
+	s.mu.Lock()
+	if s.warned == nil {
+		s.warned = map[string]bool{}
+	}
+	for _, pat := range s.dynamic {
+		if hit, err := path.Match(pat.Glob, prefix); err != nil || !hit {
+			continue
+		}
+		message := paths.NonDirectoryGlobWarning(pat.Glob, prefix)
+		if s.warned[message] {
+			continue
+		}
+		s.warned[message] = true
+		fresh = append(fresh, message)
+	}
+	s.mu.Unlock()
+	for _, message := range fresh {
+		s.warn(message)
+	}
 }
 
 // pinAnchor resolves the longest existing prefix of anchor through this
@@ -633,6 +825,9 @@ func (s *mountState) exclusionDepth(p string) (int, bool) {
 // its read-only declaration still covers a deeper re-included path.
 func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
 	for _, tree := range s.trees {
+		if s.ignored[tree.prefix] {
+			continue
+		}
 		if !coversPath(tree.prefix, p) {
 			continue
 		}
@@ -645,6 +840,9 @@ func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
 	}
 	for i := range s.positive {
 		rule := &s.positive[i]
+		if s.ignored[rule.prefix] {
+			continue
+		}
 		if !coversPath(rule.prefix, p) {
 			continue
 		}
@@ -656,7 +854,7 @@ func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
 			readOnly = readOnly || rule.readOnly
 		}
 	}
-	if prefix, _, _, ro, dynOK := s.dynamicTreeFor(p); dynOK {
+	if prefix, _, _, ro, dynOK := s.dynamicTreeFor(p); dynOK && !s.ignored[prefix] {
 		d := pathDepth(prefix)
 		if !ok || d > depth {
 			depth, readOnly, ok = d, ro, true
@@ -672,7 +870,7 @@ func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
 // to this machine stays read-only when a read-only declaration covers it.
 func (s *mountState) anyReadOnly(p string) bool {
 	for i := range s.positive {
-		if s.positive[i].readOnly && coversPath(s.positive[i].prefix, p) {
+		if s.positive[i].readOnly && !s.ignored[s.positive[i].prefix] && coversPath(s.positive[i].prefix, p) {
 			return true
 		}
 	}
@@ -683,7 +881,9 @@ func (s *mountState) anyReadOnly(p string) bool {
 		candidate := path.Clean(p)
 		for {
 			if hit, err := path.Match(pat.Glob, candidate); err == nil && hit {
-				return true
+				if !s.ignored[candidate] {
+					return true
+				}
 			}
 			if candidate == "/" {
 				break
@@ -767,8 +967,36 @@ func (s *mountState) RefreshDynamicMatched(p string) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	if s.hasTree(prefix) {
-		return true, nil
+	if tree, exists := s.treeFor(prefix); exists {
+		switch tree.reservation() {
+		case treeIncluded:
+			return true, nil
+		case treeDiscarded:
+			return false, nil
+		}
+		if s.beforeReservedClassify != nil {
+			s.beforeReservedClassify()
+		}
+		state, err := tree.classifyReserved()
+		if err != nil {
+			return true, err
+		}
+		switch state {
+		case reservedRootMissing:
+			return true, nil
+		case reservedRootDirectory:
+			return tree.markIncluded(), nil
+		case reservedRootIgnored:
+			switch s.discardReservedTree(tree, prefix) {
+			case discardIncluded:
+				return true, nil
+			case discardAlready:
+				return false, nil
+			}
+			s.reportIgnoredRoot(prefix)
+			s.dropPrefixCache(prefix)
+			return false, nil
+		}
 	}
 	if s.exactRoots[prefix] {
 		// A literal entry is never installed from the pattern: its tree was
@@ -781,26 +1009,14 @@ func (s *mountState) RefreshDynamicMatched(p string) (bool, error) {
 		// machine first: an exception applies before any tree is installed.
 		return true, nil
 	}
-	if err := s.installTree(prefix, anchor, anchorResolved, readOnly); err != nil {
+	installed, err := s.installTree(prefix, anchor, anchorResolved, readOnly)
+	if err != nil {
 		return true, err
 	}
-	s.cacheMu.Lock()
-	for name := range s.resolved {
-		if name == prefix || strings.HasPrefix(name, prefix+"/") {
-			delete(s.resolved, name)
-		}
+	if !installed {
+		return false, nil
 	}
-	for name := range s.dirIDs {
-		if name == prefix || strings.HasPrefix(name, prefix+"/") {
-			delete(s.dirIDs, name)
-		}
-	}
-	for id, held := range s.listings {
-		if held.at == prefix || strings.HasPrefix(held.at, prefix+"/") {
-			delete(s.listings, id)
-		}
-	}
-	s.cacheMu.Unlock()
+	s.dropPrefixCache(prefix)
 	return true, nil
 }
 
@@ -955,7 +1171,20 @@ func (s *mountState) overlayView(p string, candidates []proto.DirEntry) overlayV
 
 	for _, entry := range declared {
 		child := path.Join(p, entry.Name)
+		ignoredDynamic := false
+		if !s.noRefresh && s.isDynamicRoot(child) {
+			matched, err := s.RefreshDynamicMatched(child)
+			if err != nil {
+				view.shadow[entry.Name] = true
+				seen[entry.Name] = true
+				continue
+			}
+			ignoredDynamic = !matched
+		}
 		r := s.route(child)
+		if ignoredDynamic && r.kind == sourceRemote {
+			continue
+		}
 		if r.kind == sourceHost && r.tree != nil {
 			// Only a host-tree entry can appear or disappear during a mount.
 			// Exact assets are compiled once and keep their snapshotted mode,
@@ -1395,12 +1624,26 @@ func (s *mountState) resolveHost(filename string, r route) (*hostObject, bool, e
 	if r.tree.err != nil {
 		return nil, false, r.tree.err
 	}
+	if r.tree.dynamic {
+		if err := r.tree.requireDirectoryRoot(); err != nil {
+			return nil, false, err
+		}
+	}
 	parent, name, err := r.tree.parent(r.relative)
 	if err != nil {
+		if r.tree.dynamic && (errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP)) {
+			if rootErr := r.tree.requireDirectoryRoot(); rootErr != nil {
+				return nil, false, rootErr
+			}
+		}
 		return nil, false, err
 	}
 	defer parent.Close()
 	host, err := pinHostAt(parent, name)
+	if err == nil && r.tree.dynamic && r.relative == r.tree.relative && kind(host.attr.Mode) != proto.SIFDIR {
+		host.close()
+		return nil, false, syscall.ENOENT
+	}
 	return host, true, err
 }
 
@@ -1429,6 +1672,8 @@ func (s *mountState) close() error {
 	objects := s.objects
 	s.objects = nil
 	trees := append([]*localTree(nil), s.trees...)
+	retired := append([]*os.File(nil), s.retired...)
+	s.retired = nil
 	s.mu.Unlock()
 	var result error
 	for host := range objects {
@@ -1438,6 +1683,9 @@ func (s *mountState) close() error {
 		if tree.fd != nil {
 			result = errors.Join(result, tree.fd.Close())
 		}
+	}
+	for _, fd := range retired {
+		result = errors.Join(result, fd.Close())
 	}
 	return result
 }
@@ -1498,7 +1746,7 @@ func openLocalTree(prefix string, readOnly bool) *localTree {
 // is never resolved into extra local authorization; operations through it fail
 // instead.
 func openLocalTreeRelative(pinRoot, relative, prefix string, readOnly bool) *localTree {
-	tree := &localTree{prefix: prefix, readOnly: readOnly}
+	tree := &localTree{prefix: prefix, readOnly: readOnly, dynamic: true}
 	dir, err := pinHostDirectoryPath(pinRoot)
 	if err != nil {
 		tree.err = err
@@ -1533,29 +1781,40 @@ func openLocalTreeRelative(pinRoot, relative, prefix string, readOnly bool) *loc
 		if errors.Is(err, syscall.ENOENT) {
 			tree.fd = dir
 			tree.relative = strings.Join(parts[i:], "/")
+			tree.state = treeReserved
 			return tree
 		}
 		dir.Close()
+		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+			tree.ignored = true
+			return tree
+		}
 		tree.err = err
 		return tree
 	}
-	// Validate the leaf now, while a symlink or a non-directory root is still a
-	// configuration error. A missing root is installable: the first mkdir is
-	// what creates it, with the requested mode.
+	// Only a real directory is a local tree root. A file or symlink match is
+	// ignored and diagnosed by the caller; it never resolves the link target or
+	// fails the session. A missing root is installable: the first mkdir is what
+	// creates it, with the requested mode.
 	if host, err := pinHostAt(dir, parts[len(parts)-1]); err == nil {
 		mode := kind(host.attr.Mode)
 		host.close()
 		if mode != proto.SIFDIR {
 			dir.Close()
-			if mode == proto.SIFLNK {
-				tree.err = syscall.ELOOP
-			} else {
-				tree.err = syscall.ENOTDIR
-			}
+			tree.ignored = true
 			return tree
 		}
-	} else if !errors.Is(err, syscall.ENOENT) {
+	} else if errors.Is(err, syscall.ENOENT) {
+		tree.fd = dir
+		tree.relative = parts[len(parts)-1]
+		tree.state = treeReserved
+		return tree
+	} else {
 		dir.Close()
+		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+			tree.ignored = true
+			return tree
+		}
 		tree.err = err
 		return tree
 	}
@@ -1691,6 +1950,11 @@ func (t *localTree) ensureParent(relative string) error {
 }
 
 func (t *localTree) lookup(filename string) (*hostObject, error) {
+	if t.dynamic {
+		if err := t.requireDirectoryRoot(); err != nil {
+			return nil, err
+		}
+	}
 	relative := strings.TrimPrefix(strings.TrimPrefix(filename, t.prefix), "/")
 	relative = path.Join(t.relative, relative)
 	parent, name, err := t.parent(relative)
@@ -1699,6 +1963,135 @@ func (t *localTree) lookup(filename string) (*hostObject, error) {
 	}
 	defer parent.Close()
 	return pinHostAt(parent, name)
+}
+
+// requireDirectoryRoot verifies that the dynamic root still names a real
+// directory. A root removed or replaced by a non-directory is missing for this
+// local rule, so the caller answers ENOENT instead of exposing the replacement
+// or falling back to a same-named remote entry.
+func (t *localTree) requireDirectoryRoot() error {
+	if t.err != nil {
+		return t.err
+	}
+	if t.fd == nil {
+		return syscall.ENOENT
+	}
+	if t.relative == "" || t.relative == "." {
+		t.markIncluded()
+		return nil
+	}
+	fd, err := unix.FcntlInt(t.fd.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	dir := os.NewFile(uintptr(fd), t.prefix)
+	for _, component := range strings.Split(t.relative, "/") {
+		if component == "" || component == "." {
+			continue
+		}
+		if component == ".." {
+			dir.Close()
+			return syscall.EPERM
+		}
+		next, err := openHostDirectoryAt(dir, component)
+		dir.Close()
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+				return syscall.ENOENT
+			}
+			return err
+		}
+		dir = next
+	}
+	dir.Close()
+	t.markIncluded()
+	return nil
+}
+
+// includeIfDirectory records that a mutation materialized the root as a real
+// directory, so a later replacement keeps the included-root ENOENT behavior.
+func (t *localTree) includeIfDirectory() {
+	if t.isReserved() {
+		_ = t.requireDirectoryRoot()
+	}
+}
+
+func (t *localTree) isReserved() bool {
+	return t.reservation() == treeReserved
+}
+
+func (t *localTree) reservation() treeLifecycle {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	return t.state
+}
+
+func (t *localTree) markIncluded() bool {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	if t.state == treeReserved {
+		t.state = treeIncluded
+	}
+	return t.state == treeIncluded
+}
+
+func (t *localTree) discardReserved() treeDiscardOutcome {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	switch t.state {
+	case treeReserved:
+		t.state = treeDiscarded
+		return discardNow
+	case treeIncluded:
+		return discardIncluded
+	default:
+		return discardAlready
+	}
+}
+
+// classifyReserved checks what a root reserved while missing names now. Only
+// a real directory clears the reservation; a non-directory is ignored like
+// any other non-directory glob match instead of staying an included root.
+func (t *localTree) classifyReserved() (reservedRootState, error) {
+	if t.err != nil {
+		return reservedRootMissing, t.err
+	}
+	if t.fd == nil {
+		return reservedRootMissing, nil
+	}
+	if t.relative == "" || t.relative == "." {
+		return reservedRootDirectory, nil
+	}
+	fd, err := unix.FcntlInt(t.fd.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return reservedRootMissing, err
+	}
+	dir := os.NewFile(uintptr(fd), t.prefix)
+	for _, component := range strings.Split(t.relative, "/") {
+		if component == "" || component == "." {
+			continue
+		}
+		if component == ".." {
+			dir.Close()
+			return reservedRootMissing, syscall.EPERM
+		}
+		next, err := openHostDirectoryAt(dir, component)
+		dir.Close()
+		if err == nil {
+			dir = next
+			continue
+		}
+		switch {
+		case errors.Is(err, syscall.ENOENT):
+			return reservedRootMissing, nil
+		case errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ELOOP):
+			return reservedRootIgnored, nil
+		default:
+			return reservedRootMissing, err
+		}
+	}
+	dir.Close()
+	return reservedRootDirectory, nil
 }
 
 func openHostAsset(filename string) (*hostObject, error) {

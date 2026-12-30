@@ -58,6 +58,7 @@ type Pattern struct {
 type Set struct {
 	rules    []Rule
 	patterns []Pattern
+	warnings []string
 }
 
 // New expands globs and validates that each entry is absolute. Missing entries
@@ -66,6 +67,7 @@ type Set struct {
 func New(patterns []string, readOnly bool) (*Set, error) {
 	var rules []Rule
 	var globs []Pattern
+	var warnings []string
 	add := func(p string, fromGlob bool) {
 		p = strings.TrimSuffix(p, "/")
 		if p != "" {
@@ -96,11 +98,40 @@ func New(patterns []string, readOnly bool) (*Set, error) {
 			return nil, fmt.Errorf("bad pattern %q: %w", pat, err)
 		}
 		for _, m := range matches {
-			add(filepath.Clean(m), true)
+			cleaned := filepath.Clean(m)
+			if info, err := os.Lstat(cleaned); err != nil || !info.IsDir() {
+				warnings = appendWarnings(warnings, []string{NonDirectoryGlobWarning(glob, cleaned)})
+				continue
+			}
+			add(cleaned, true)
 		}
 	}
 	sortRules(rules)
-	return &Set{rules: rules, patterns: mergePatterns(nil, globs)}, nil
+	return &Set{rules: rules, patterns: mergePatterns(nil, globs), warnings: warnings}, nil
+}
+
+// NonDirectoryGlobWarning names the rule and the matched path so a reader can
+// diagnose a match the policy did not accept without rereading the
+// configuration.
+func NonDirectoryGlobWarning(glob, matched string) string {
+	return fmt.Sprintf("local.paths glob %q matched %s, which is not a directory; ignoring it", glob, matched)
+}
+
+// appendWarnings appends src to dst, keeping first occurrences so merged rule
+// sets do not report the same match twice.
+func appendWarnings(dst, src []string) []string {
+	known := make(map[string]struct{}, len(dst))
+	for _, warning := range dst {
+		known[warning] = struct{}{}
+	}
+	for _, warning := range src {
+		if _, ok := known[warning]; ok {
+			continue
+		}
+		known[warning] = struct{}{}
+		dst = append(dst, warning)
+	}
+	return dst
 }
 
 // mergePatterns combines two glob lists, keeping one entry per pattern and
@@ -382,7 +413,7 @@ func (s *Set) WithReadOnly(ro map[string]bool) *Set {
 		out = append(out, r)
 	}
 	sortRules(out)
-	return &Set{rules: out, patterns: s.patterns}
+	return &Set{rules: out, patterns: s.patterns, warnings: append([]string(nil), s.warnings...)}
 }
 
 // Match reports whether p belongs to a local tree, and whether it is read-only.
@@ -471,7 +502,7 @@ func (s *Set) WithResolvedAnchors() *Set {
 			patterns[i].AnchorResolved = real
 		}
 	}
-	return &Set{rules: s.rules, patterns: patterns}
+	return &Set{rules: s.rules, patterns: patterns, warnings: append([]string(nil), s.warnings...)}
 }
 
 // WithPatterns returns the set with additional glob rules. It is used where a
@@ -482,7 +513,7 @@ func (s *Set) WithPatterns(patterns []Pattern) *Set {
 	if s == nil {
 		return &Set{patterns: mergePatterns(nil, patterns)}
 	}
-	return &Set{rules: s.rules, patterns: mergePatterns(s.patterns, patterns)}
+	return &Set{rules: s.rules, patterns: mergePatterns(s.patterns, patterns), warnings: append([]string(nil), s.warnings...)}
 }
 
 // Patterns returns the configured globs, in first-seen order.
@@ -491,4 +522,13 @@ func (s *Set) Patterns() []Pattern {
 		return nil
 	}
 	return append([]Pattern(nil), s.patterns...)
+}
+
+// Warnings returns the matches a glob rejected because they are not
+// directories. The caller decides how to surface them.
+func (s *Set) Warnings() []string {
+	if s == nil {
+		return nil
+	}
+	return append([]string(nil), s.warnings...)
 }

@@ -99,6 +99,9 @@ type Layout struct {
 	// RemoteCache enables the ADR-010 option D session content cache when it
 	// names at least one target. A nil or empty policy leaves caching off.
 	RemoteCache *RemoteCachePolicy
+	// Warn reports runtime diagnostics that do not fail the session, such as
+	// a glob that matched a non-directory after the mount.
+	Warn func(string)
 }
 
 // DynamicPattern is a glob rule evaluated at lookup time for paths that do
@@ -1612,6 +1615,7 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		if err != nil {
 			return nil, nil, 0, errnoFromErr(err)
 		}
+		r.tree.includeIfDirectory()
 		h := &handle{fd: fd, path: p, lay: n.lay, base: attr, appendOnly: flags&uint32(os.O_APPEND) != 0}
 		return n.newEntry(ctx, p, backing{kind: sourceHost, attr: attr, tree: r.tree, readOnly: n.state.protected[[2]uint64{attr.Dev, attr.Ino}]}, out), h, 0, 0
 	}
@@ -1907,6 +1911,10 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		defer newParentFile.Close()
 		if err := unix.Renameat(int(oldParent.Fd()), oldName, int(newParentFile.Fd()), newBase); err != nil {
 			return errnoFromErr(err)
+		}
+		oldRoute.tree.includeIfDirectory()
+		if newRoute.tree != oldRoute.tree {
+			newRoute.tree.includeIfDirectory()
 		}
 	case sourceRemote:
 		if errno := n.metaErr(&proto.FxReq{Op: proto.FxRename, Path: from, Arg: to}); errno != 0 {

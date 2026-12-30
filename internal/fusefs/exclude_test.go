@@ -210,6 +210,65 @@ func TestExclusionRules__LongestPrefixDepthAndReadOnlyOwnership(t *testing.T) {
 	requireListedMode(t, privateNode, "shared", proto.SIFDIR|0o755)
 }
 
+// A deeper glob that matches a non-directory is ignored for precedence too, so
+// a remote exception above it still owns lookup, attributes and enumeration.
+func TestIgnoredDeeperGlobNonDirectory__DoesNotOverrideRemoteException(t *testing.T) {
+	base := t.TempDir()
+	tasks := filepath.Join(base, "tasks")
+	home := filepath.Join(tasks, "r", "home")
+	private := filepath.Join(home, "skills", "private")
+	glob := filepath.Join(tasks, "*", "home", "skills", "private")
+
+	mustHostDir(t, filepath.Join(home, "skills"))
+	mustHostFile(t, private, "host-private", 0o600)
+	warn, warnings := captureWarnings()
+	lay := excludeLayout(t,
+		[]string{filepath.Join(tasks, "*", "home"), glob},
+		nil,
+		[]string{filepath.Join(home, "skills")},
+	)
+	lay.Warn = warn
+	root, remote := sourceRoot(t, lay)
+	daemonFile(t, remote, private, []byte("remote-private"), 0o640)
+
+	node, _ := lookupNode(t, root, private)
+	requireBacking(t, node, private, sourceRemote, false)
+	if got := string(readNode(t, node)); got != "remote-private" {
+		t.Fatalf("content = %q, want remote-private", got)
+	}
+	var attr fuse.AttrOut
+	if errno := node.Getattr(context.Background(), nil, &attr); errno != 0 {
+		t.Fatalf("getattr: %v", errno)
+	}
+	if attr.Mode != proto.SIFREG|0o640 {
+		t.Fatalf("attr mode = %o, want remote %o", attr.Mode, proto.SIFREG|0o640)
+	}
+	skills, _ := lookupNode(t, root, filepath.Join(home, "skills"))
+	requireListed(t, skills, "private")
+	requireListedMode(t, skills, "private", proto.SIFREG|0o640)
+	if got := warnings(); !hasWarning(got, glob, private) {
+		t.Fatalf("warnings = %q, want rule and path", got)
+	}
+
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(private, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(private, "local.txt"), []byte("LOCAL-DIR"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	localPath := filepath.Join(private, "local.txt")
+	localNode, _ := lookupNode(t, root, localPath)
+	requireBacking(t, localNode, localPath, sourceHost, false)
+	if got := string(readNode(t, localNode)); got != "LOCAL-DIR" {
+		t.Fatalf("re-included content = %q, want LOCAL-DIR", got)
+	}
+	skills, _ = lookupNode(t, root, filepath.Join(home, "skills"))
+	requireListedMode(t, skills, "private", proto.SIFDIR|0o755)
+}
+
 // TestExclusionRules__WritesSidesAndReadOnlyFailures covers the write side of the
 // rule set: a remote-owned name is answered by the daemon only, a local read-only
 // claim fails the write explicitly, and a failed write is never redirected to the
