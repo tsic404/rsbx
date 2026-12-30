@@ -176,8 +176,9 @@ func TestOpenLocalTree__PinsNearestExistingAncestor(t *testing.T) {
 	root.fd.Close()
 }
 
-// openLocalTreeRelative refuses absolute or escaping relative paths, validates
-// the leaf type, and stops the walk at the first missing component.
+// openLocalTreeRelative refuses absolute or escaping relative paths, ignores
+// a non-directory component or leaf, and stops the walk at the first missing
+// component.
 func TestOpenLocalTreeRelative__ValidatesRelativeAndLeaf(t *testing.T) {
 	base := t.TempDir()
 	if err := os.Mkdir(filepath.Join(base, "dir"), 0o755); err != nil {
@@ -212,14 +213,14 @@ func TestOpenLocalTreeRelative__ValidatesRelativeAndLeaf(t *testing.T) {
 	} else {
 		tree.fd.Close()
 	}
-	if tree := openLocalTreeRelative(base, "plainfile/child", "/p", false); tree.err == nil {
-		t.Fatal("a component that is a file was accepted")
+	if tree := openLocalTreeRelative(base, "plainfile/child", "/p", false); !tree.ignored || tree.err != nil || tree.fd != nil {
+		t.Fatalf("a component that is a file: %+v", tree)
 	}
-	if tree := openLocalTreeRelative(base, "linkleaf", "/p", false); !errors.Is(tree.err, syscall.ELOOP) {
-		t.Fatalf("symlink leaf = %v, want ELOOP", tree.err)
+	if tree := openLocalTreeRelative(base, "linkleaf", "/p", false); !tree.ignored || tree.err != nil || tree.fd != nil {
+		t.Fatalf("symlink leaf: %+v", tree)
 	}
-	if tree := openLocalTreeRelative(base, "plainfile", "/p", false); !errors.Is(tree.err, syscall.ENOTDIR) {
-		t.Fatalf("file leaf = %v, want ENOTDIR", tree.err)
+	if tree := openLocalTreeRelative(base, "plainfile", "/p", false); !tree.ignored || tree.err != nil || tree.fd != nil {
+		t.Fatalf("file leaf: %+v", tree)
 	}
 	if tree := openLocalTreeRelative(base, "absentleaf", "/p", false); tree.err != nil || tree.relative != "absentleaf" {
 		t.Fatalf("missing leaf: %+v", tree)
@@ -672,8 +673,9 @@ func TestRetainListing__SkipsCreatedCoveredAndIdentitylessNames(t *testing.T) {
 }
 
 // overlayView reports the current host mode for a declared name, shadows a name
-// whose backing is missing, and hides a name a dynamic rule cannot apply.
-func TestOverlayView__ShadowsMissingLocalNamesAndBadRules(t *testing.T) {
+// whose backing is missing, and shadows a local name covered by an exact
+// root even when a dynamic rule also matches it.
+func TestOverlayView__ShadowsMissingLocalNamesAndCoveredLocalNames(t *testing.T) {
 	base := t.TempDir()
 	present := covWriteHost(t, base, "present", []byte("x"), 0o640)
 	covWriteHost(t, base, "claimed-one", []byte("daemon"), 0o600)
@@ -699,7 +701,7 @@ func TestOverlayView__ShadowsMissingLocalNamesAndBadRules(t *testing.T) {
 		t.Fatalf("a declared name with no backing was not shadowed: %+v", view)
 	}
 	if !view.shadow["claimed-one"] {
-		t.Fatalf("a dynamic name with no local backing was not shadowed: %+v", view)
+		t.Fatalf("a name local through the covering exact root was not shadowed: %+v", view)
 	}
 	mode := uint32(0)
 	for _, entry := range view.entries {

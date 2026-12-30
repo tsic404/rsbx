@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"rsbx/internal/config"
+	"rsbx/internal/paths"
 	"rsbx/internal/policy"
 	"rsbx/internal/rpc"
 	"rsbx/internal/workspace"
@@ -397,6 +398,25 @@ func TestStartupDiagnostics__ReportsLocalOnlyPrograms(t *testing.T) {
 	if len(warnings) != 1 || !strings.Contains(warnings[0], shellPath) ||
 		!strings.Contains(warnings[0], "not present on the daemon") {
 		t.Fatalf("missing remote program warning = %q", warnings)
+	}
+}
+
+// Glob matches that are not directories are reported as startup diagnostics,
+// even when there is no policy to probe the daemon with.
+func TestStartupDiagnostics__ReportsIgnoredGlobMatches(t *testing.T) {
+	base := t.TempDir()
+	file := filepath.Join(base, "plain")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	glob := filepath.Join(base, "*")
+	set, err := paths.New([]string{glob}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warnings := (&Plan{Local: set}).StartupDiagnostics(context.Background())
+	if len(warnings) != 1 || !strings.Contains(warnings[0], glob) || !strings.Contains(warnings[0], file) {
+		t.Fatalf("startup diagnostics = %q, want rule and ignored path", warnings)
 	}
 }
 

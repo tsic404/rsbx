@@ -1,8 +1,10 @@
 package sandbox
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -155,5 +157,53 @@ func TestSessionPathsDuplicateWritableAndReadOnly__StaysNonWritable(t *testing.T
 	}
 	if plan.Local.Writable(filepath.Join(tree, "state.json")) {
 		t.Fatal("a prefix declared both writable and read-only became writable")
+	}
+}
+
+// Without a workspace, allocation is the last glob expansion. A non-directory
+// matched after startup must be reported before allocation without being
+// accessed, and the session must still allocate with that match ignored.
+func TestNoWorkspaceStartupDiagnostics__ReportsGlobMatchAddedBeforeAllocation(t *testing.T) {
+	dir := tempDirOutsideTmp(t)
+	for _, helper := range []string{"rsbx-tramp", "rsbx-guard"} {
+		if err := os.WriteFile(filepath.Join(dir, helper), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := filepath.Join(dir, "workspaces")
+	glob := filepath.Join(root, "*", "*", "codex-home")
+	cfg := testCfg()
+	cfg.Sandbox.Mount = filepath.Join(dir, "mounts")
+	cfg.Sandbox.Cache = filepath.Join(dir, "cache")
+	cfg.Local.Paths = []string{glob}
+	plan, err := Prepare(cfg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+
+	file := filepath.Join(root, "device", "task", "codex-home")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("not-a-directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	warnings := plan.StartupDiagnostics(context.Background())
+	found := false
+	for _, warning := range warnings {
+		if strings.Contains(warning, glob) && strings.Contains(warning, file) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("startup diagnostics = %q, want rule %q and path %q", warnings, glob, file)
+	}
+	if err := plan.allocateSession(); err != nil {
+		t.Fatalf("allocation failed after ignoring the non-directory: %v", err)
+	}
+	if plan.Local.IsLocal(file) {
+		t.Fatal("the non-directory glob match became a local tree")
 	}
 }

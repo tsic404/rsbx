@@ -43,6 +43,84 @@ func TestNewGlobMatchingDirectories__ReportsDynamicAndReadOnlyRoots(t *testing.T
 	}
 }
 
+// A glob only selects real directories. Regular files, symlinks (even ones
+// pointing at a directory), and dangling links are diagnosed and ignored; the
+// target of a symlink must never become a root of its own.
+func TestNewGlobNonDirectories__IgnoredWithRuleAndPathDiagnostic(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "one"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(base, "plain")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(base, "dangling")
+	if err := os.Symlink(filepath.Join(base, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	glob := filepath.Join(base, "*")
+	set, err := New([]string{glob}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := set.GlobRoots(), []string{filepath.Join(base, "one")}; !reflect.DeepEqual(got, want) {
+		t.Errorf("glob roots = %v, want %v", got, want)
+	}
+	if got := set.Roots(); reflect.DeepEqual(got, []string{outside}) || containsString(got, outside) {
+		t.Errorf("symlink target became a root: %v", got)
+	}
+	warnings := set.Warnings()
+	if len(warnings) != 3 {
+		t.Fatalf("warnings = %q, want one per ignored match", warnings)
+	}
+	for _, path := range []string{file, link, dangling} {
+		want := NonDirectoryGlobWarning(glob, path)
+		if !containsString(warnings, want) {
+			t.Errorf("warnings = %q, missing %q", warnings, want)
+		}
+	}
+}
+
+func TestGlobWarnings__SurviveSetTransformsAndDedupe(t *testing.T) {
+	base := t.TempDir()
+	file := filepath.Join(base, "plain")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	glob := filepath.Join(base, "*")
+	set, err := New([]string{glob}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := NonDirectoryGlobWarning(glob, file)
+	for name, got := range map[string]*Set{
+		"With":                set.With(set),
+		"WithReadOnly":        set.WithReadOnly(map[string]bool{}),
+		"WithResolvedAnchors": set.WithResolvedAnchors(),
+		"WithPatterns":        set.WithPatterns(nil),
+	} {
+		warnings := got.Warnings()
+		if len(warnings) != 1 || warnings[0] != want {
+			t.Errorf("%s warnings = %q, want [%q]", name, warnings, want)
+		}
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
 // mergePatterns is called with an older and a newer rule list; the first entry
 // for a glob survives, a read-only declaration wins, and missing anchors are
 // filled from the duplicate rather than dropped.
@@ -177,7 +255,7 @@ func TestNilSetAccessors__AnswerEmpty(t *testing.T) {
 	if set.WithReadOnly(map[string]bool{}) != nil {
 		t.Error("WithReadOnly on a nil set returned a set")
 	}
-	if set.Roots() != nil || set.GlobRoots() != nil || set.ReadOnlyRoots() != nil || set.Patterns() != nil {
+	if set.Roots() != nil || set.GlobRoots() != nil || set.ReadOnlyRoots() != nil || set.Patterns() != nil || set.Warnings() != nil {
 		t.Error("nil set reported roots or patterns")
 	}
 	if local, readOnly := set.Match("/x"); local || readOnly {
