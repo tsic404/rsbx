@@ -2,11 +2,13 @@ package pty
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -30,17 +32,34 @@ func TestInterruptProbe(t *testing.T) {
 		return
 	}
 	report := bufio.NewWriter(os.NewFile(3, "probe-report"))
+	var reportMu sync.Mutex
 	var signals, bytes atomic.Int32
-	reportLine := func(format string, args ...any) {
+	// The signal handler, the reader and the main goroutine all report through
+	// one bufio.Writer. Unsynchronized flushes drop lines and trip the race
+	// detector in the probe, which the driver can only see as a report that
+	// closed before DONE.
+	writeLine := func(format string, args ...any) {
 		fmt.Fprintf(report, format+"\n", args...)
 		report.Flush()
+	}
+	reportLine := func(format string, args ...any) {
+		reportMu.Lock()
+		defer reportMu.Unlock()
+		writeLine(format, args...)
+	}
+	// Count and line stay under one lock so the DONE snapshot matches the
+	// events the driver has already read.
+	reportEvent := func(counter *atomic.Int32, format string, args ...any) {
+		reportMu.Lock()
+		defer reportMu.Unlock()
+		counter.Add(1)
+		writeLine(format, args...)
 	}
 	sigc := make(chan os.Signal, 8)
 	signal.Notify(sigc, syscall.SIGINT)
 	go func() {
 		for range sigc {
-			signals.Add(1)
-			reportLine("SIGINT")
+			reportEvent(&signals, "SIGINT")
 		}
 	}()
 	// The driver switches the terminal's mode before it tells this probe to
@@ -53,8 +72,7 @@ func TestInterruptProbe(t *testing.T) {
 			for {
 				n, err := os.Stdin.Read(buf)
 				if n > 0 {
-					bytes.Add(1)
-					reportLine("BYTE %02x", buf[0])
+					reportEvent(&bytes, "BYTE %02x", buf[0])
 				}
 				if err != nil {
 					return
@@ -80,13 +98,41 @@ func TestInterruptProbe(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(interruptProbeSettle)
-	reportLine("DONE signals=%d bytes=%d", signals.Load(), bytes.Load())
+	reportMu.Lock()
+	writeLine("DONE signals=%d bytes=%d", signals.Load(), bytes.Load())
+	reportMu.Unlock()
 	os.Exit(0)
 }
 
-// probeReport streams the probe's report lines.
+// probeReport streams the probe's report lines and records how the probe
+// ended, so a failure can tell a lost report from a probe that died.
 type probeReport struct {
-	lines chan string
+	lines   chan string
+	stdout  bytes.Buffer
+	stderr  bytes.Buffer
+	exited  chan struct{}
+	exitErr error
+}
+
+func probeExitStatus(err error) string {
+	if err == nil {
+		return "exit status 0"
+	}
+	return err.Error()
+}
+
+// awaitExit waits for the probe to exit and returns its exit error and any
+// output it captured. The buffers are only read after Wait returns so the
+// copy goroutines have finished writing them.
+func (p *probeReport) awaitExit(t *testing.T, timeout time.Duration) (error, string) {
+	t.Helper()
+	select {
+	case <-p.exited:
+	case <-time.After(timeout):
+		t.Fatalf("probe did not exit within %s", timeout)
+	}
+	out := strings.TrimSpace(p.stdout.String() + "\n" + p.stderr.String())
+	return p.exitErr, out
 }
 
 // next returns the next report line, failing the test if the probe goes quiet.
@@ -95,7 +141,8 @@ func (p *probeReport) next(t *testing.T, deadline time.Duration) string {
 	select {
 	case line, ok := <-p.lines:
 		if !ok {
-			t.Fatal("probe report closed before the run finished")
+			exitErr, output := p.awaitExit(t, 5*time.Second)
+			t.Fatalf("probe report closed before the run finished: %s, output %q", probeExitStatus(exitErr), output)
 		}
 		return line
 	case <-time.After(deadline):
@@ -125,9 +172,17 @@ func startInterruptProbe(t *testing.T) (*os.File, *os.File, *probeReport, func()
 	if err != nil {
 		t.Fatal(err)
 	}
+	lines := &probeReport{
+		lines:  make(chan string, 32),
+		exited: make(chan struct{}),
+	}
 	cmd := exec.Command(executable, "-test.run=^TestInterruptProbe$")
 	cmd.Env = append(os.Environ(), "RSBX_TEST_INTERRUPT_PROBE=1")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.Stdin = slave
+	// The driver never reads the pty master, so probe output sent there was
+	// lost exactly when a dying probe needed to explain itself.
+	cmd.Stdout = &lines.stdout
+	cmd.Stderr = &lines.stderr
 	cmd.ExtraFiles = []*os.File{reportW, controlR}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err := cmd.Start(); err != nil {
@@ -135,7 +190,10 @@ func startInterruptProbe(t *testing.T) (*os.File, *os.File, *probeReport, func()
 	}
 	reportW.Close()
 	controlR.Close()
-	lines := &probeReport{lines: make(chan string, 32)}
+	go func() {
+		lines.exitErr = cmd.Wait()
+		close(lines.exited)
+	}()
 	go func() {
 		scanner := bufio.NewScanner(reportR)
 		for scanner.Scan() {
@@ -145,7 +203,7 @@ func startInterruptProbe(t *testing.T) (*os.File, *os.File, *probeReport, func()
 	}()
 	done := func() {
 		cmd.Process.Kill()
-		cmd.Wait()
+		<-lines.exited
 		master.Close()
 		slave.Close()
 		reportR.Close()
@@ -236,6 +294,9 @@ func TestInterruptKeyRouting__SignalOrByteFollowsIsig(t *testing.T) {
 				case strings.HasPrefix(line, "BYTE "):
 					bytes++
 				}
+			}
+			if exitErr, output := reports.awaitExit(t, 10*time.Second); exitErr != nil || output != "" {
+				t.Fatalf("probe exited after DONE with %s, output %q", probeExitStatus(exitErr), output)
 			}
 			if signals != tc.wantSignals {
 				t.Fatalf("signals = %d, want %d: one keypress had %d owners", signals, tc.wantSignals, signals)
