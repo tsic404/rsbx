@@ -134,3 +134,20 @@ func fillHostTimes(a *proto.Attr, st *syscall.Stat_t) {
 	a.Mtime, a.MtimeNsec = st.Mtim.Sec, uint32(st.Mtim.Nsec)
 	a.Ctime, a.CtimeNsec = st.Ctim.Sec, uint32(st.Ctim.Nsec)
 }
+
+func statfsFile(f *os.File) (proto.Statfs, error) {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(int(f.Fd()), &st); err != nil {
+		return proto.Statfs{}, err
+	}
+	return proto.Statfs{
+		Bsize:   uint32(st.Bsize),
+		Frsize:  uint32(st.Frsize),
+		Blocks:  st.Blocks,
+		Bfree:   st.Bfree,
+		Bavail:  st.Bavail,
+		Files:   st.Files,
+		Ffree:   st.Ffree,
+		Namelen: uint32(st.Namelen),
+	}, nil
+}

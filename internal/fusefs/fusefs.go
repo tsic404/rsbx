@@ -165,6 +165,7 @@ var _ = (fs.NodeSetattrer)((*Node)(nil))
 var _ = (fs.FileFlusher)((*handle)(nil))
 var _ = (fs.FileFsyncer)((*handle)(nil))
 var _ = (fs.NodeFsyncer)((*Node)(nil))
+var _ = (fs.NodeStatfser)((*Node)(nil))
 
 // NewRoot compiles rooted host mappings for one mount. Call Err before mounting,
 // and Close after unmounting to release every descriptor the layout owns.
@@ -406,6 +407,79 @@ func (n *Node) remoteStat(p string) (proto.Attr, bool, bool, syscall.Errno) {
 		return proto.Attr{}, false, false, syscall.EIO
 	}
 	return resp.Attr, resp.Created, resp.Volatile, 0
+}
+
+func (n *Node) remoteStatfs(p string) (proto.Statfs, syscall.Errno) {
+	if n.lay.Remote == nil {
+		return proto.Statfs{}, syscall.EIO
+	}
+	resp, err := n.lay.Remote.Do(&proto.FxReq{Op: proto.FxStatfs, Path: p})
+	if err != nil {
+		return proto.Statfs{}, errnoFromErr(err)
+	}
+	if resp == nil {
+		return proto.Statfs{}, syscall.EIO
+	}
+	if errno := respErrno(resp); errno != 0 {
+		return proto.Statfs{}, errno
+	}
+	if resp.Kind != proto.KStatfs {
+		return proto.Statfs{}, syscall.EIO
+	}
+	return resp.Statfs, 0
+}
+
+// Statfs routes a capacity query to the source side that hosts this node.
+// The node keeps the source chosen when it was established, so a path later
+// covered by a different rule cannot redirect an open handle's query. Unlike
+// C-19 path attributes, capacity is never retained: each query goes back to
+// its source because the source filesystem can change at any time.
+func (n *Node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
+	p := n.currentPath()
+	remote := n.src.kind == sourceRemote || n.src.kind == sourceUnion
+	if n.src.kind == sourceHost && kind(n.src.attr.Mode) == proto.SIFDIR && n.state != nil && n.state.hasExclusionBelow(p) {
+		// A directory whose rules merge local and remote children answers as
+		// the daemon's same path, even when one side currently has none.
+		remote = true
+	}
+	if remote {
+		st, errno := n.remoteStatfs(p)
+		if errno != 0 {
+			return errno
+		}
+		fillStatfsOut(out, st)
+		return 0
+	}
+	if n.src.kind == sourceHost {
+		host, owned, errno := n.hostMetadata()
+		if errno != 0 {
+			return errno
+		}
+		if owned {
+			defer host.close()
+		}
+		st, err := host.statfs()
+		if err != nil {
+			return errnoFromErr(err)
+		}
+		fillStatfsOut(out, st)
+		return 0
+	}
+	// Synthetic session facilities and structural sandbox links have no
+	// source filesystem on either side; refusing is honest and never invents
+	// zero capacity.
+	return syscall.ENOSYS
+}
+
+func fillStatfsOut(out *fuse.StatfsOut, st proto.Statfs) {
+	out.Blocks = st.Blocks
+	out.Bfree = st.Bfree
+	out.Bavail = st.Bavail
+	out.Files = st.Files
+	out.Ffree = st.Ffree
+	out.Bsize = st.Bsize
+	out.Frsize = st.Frsize
+	out.NameLen = st.Namelen
 }
 
 // hostMetadata uses the mapping selected at Lookup. It never asks the policy
@@ -1903,7 +1977,7 @@ func respErrno(resp *proto.FxResp) syscall.Errno {
 		return syscall.Errno(resp.Errno)
 	}
 	switch resp.Kind {
-	case proto.KOk, proto.KStat:
+	case proto.KOk, proto.KStat, proto.KStatfs:
 		return 0
 	case proto.KNone:
 		return syscall.ENOENT

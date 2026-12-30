@@ -5,6 +5,8 @@ package fsremote
 import (
 	"os"
 	"syscall"
+
+	"rsbx/internal/proto"
 )
 
 // Non-Linux builds cannot exercise the real syscalls; these stubs exist so the
@@ -44,3 +46,5 @@ func statMode(st *syscall.Stat_t) uint32 { return uint32(st.Mode) }
 func statDev(st *syscall.Stat_t) uint64 { return uint64(st.Dev) }
 
 func statNlink(st *syscall.Stat_t) uint32 { return uint32(st.Nlink) }
+
+func statfsPath(string) (proto.Statfs, error) { return proto.Statfs{}, syscall.ENOSYS }

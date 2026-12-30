@@ -66,6 +66,18 @@ func (h *hostObject) open(flags uint32) (*os.File, error) {
 	return reopenHost(h, flags)
 }
 
+// statfs reads capacity through the pinned descriptor, so the answer belongs
+// to the filesystem hosting the inode this object names rather than to
+// whatever the name resolves to at query time.
+func (h *hostObject) statfs() (proto.Statfs, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.file == nil {
+		return proto.Statfs{}, syscall.EBADF
+	}
+	return statfsFile(h.file)
+}
+
 func (h *hostObject) close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

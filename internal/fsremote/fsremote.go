@@ -392,6 +392,8 @@ func (s *Server) handle(req *proto.FxReq) *proto.FxResp {
 		return s.fxSetlk(req, true)
 	case proto.FxStat:
 		return s.fxStat(req)
+	case proto.FxStatfs:
+		return s.fxStatfs(req)
 	case proto.FxList:
 		return s.fxList(req)
 	case proto.FxReadlink:
@@ -461,6 +463,14 @@ func (s *Server) fxStat(req *proto.FxReq) *proto.FxResp {
 		s.markDir(req.Path, &st, nil)
 	}
 	return &proto.FxResp{ID: req.ID, Kind: proto.KStat, Attr: attrOf(&st), Created: s.isCreated(req.Path)}
+}
+
+func (s *Server) fxStatfs(req *proto.FxReq) *proto.FxResp {
+	st, err := statfsPath(req.Path)
+	if err != nil {
+		return errResp(req.ID, err)
+	}
+	return &proto.FxResp{ID: req.ID, Kind: proto.KStatfs, Statfs: st}
 }
 
 func (s *Server) fxList(req *proto.FxReq) *proto.FxResp {
