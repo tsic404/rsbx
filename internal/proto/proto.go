@@ -119,6 +119,11 @@ const (
 	FxFtruncate = 27 // Handle, Offset (new length)
 	FxFchmod    = 28 // Handle, Mode (permission bits)
 	FxFutimes   = 29 // Handle, Arg "<atime>,<mtime>" ns, negative field = omit
+	// FxStatfs reports the capacity of the filesystem hosting Path. It is a
+	// path operation rather than a handle one: the view fixes an open
+	// handle's source when it opens, then asks that source about the same
+	// literal path.
+	FxStatfs = 30 // Path -> KStatfs
 )
 
 const (
@@ -139,6 +144,8 @@ const (
 	KHandle = 7
 	// KData carries read bytes in Data, their number in Count.
 	KData = 8
+	// KStatfs carries the capacity fields of one filesystem.
+	KStatfs = 9
 )
 
 const (
@@ -555,6 +562,8 @@ type FxResp struct {
 	DirIno  uint64
 	// Lock reports the conflicting lock for FxGetlk, if any.
 	Lock *LockInfo
+	// Statfs carries the filesystem capacity fields for KStatfs.
+	Statfs Statfs
 	// Release, when set, returns Data's backing buffer to whoever owns it. The
 	// transport calls it once the frame carrying Data has been written; it is
 	// never part of the wire format and a reply the receiver keeps may leave it
@@ -568,6 +577,45 @@ type LockInfo struct {
 	Start uint64
 	End   uint64
 	Pid   uint32
+}
+
+// Statfs is the subset of Linux statfs(2) a view reports from its source
+// filesystem. Field names follow the kernel's, so a caller can map them onto
+// fuse.StatfsOut without deciding which block size computes bytes: f_bsize is
+// informational and f_frsize is the unit for f_blocks and f_bavail.
+type Statfs struct {
+	Bsize   uint32
+	Frsize  uint32
+	Blocks  uint64
+	Bfree   uint64
+	Bavail  uint64
+	Files   uint64
+	Ffree   uint64
+	Namelen uint32
+}
+
+func (s Statfs) encode(e *Enc) {
+	e.U32(s.Bsize)
+	e.U32(s.Frsize)
+	e.U64(s.Blocks)
+	e.U64(s.Bfree)
+	e.U64(s.Bavail)
+	e.U64(s.Files)
+	e.U64(s.Ffree)
+	e.U32(s.Namelen)
+}
+
+func decodeStatfs(d *Dec) Statfs {
+	return Statfs{
+		Bsize:   d.U32(),
+		Frsize:  d.U32(),
+		Blocks:  d.U64(),
+		Bfree:   d.U64(),
+		Bavail:  d.U64(),
+		Files:   d.U64(),
+		Ffree:   d.U64(),
+		Namelen: d.U32(),
+	}
 }
 
 func (r *FxResp) Encode() []byte {
@@ -607,6 +655,8 @@ func (r *FxResp) encodePrefix(e *Enc) {
 		e.U32(uint32(len(r.Data)))
 	case KErr:
 		e.Str(r.Err)
+	case KStatfs:
+		r.Statfs.encode(e)
 	case KOk:
 		// Count and optional Lock are in the fixed tail below.
 	}
@@ -747,6 +797,8 @@ func DecodeFxResp(p []byte) (*FxResp, error) {
 		r.Data = d.Raw(n)
 	case KErr:
 		r.Err = d.Str()
+	case KStatfs:
+		r.Statfs = decodeStatfs(d)
 	}
 	r.Handle = d.U64()
 	r.Count = d.U32()

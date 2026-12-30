@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"rsbx/internal/proto"
 )
 
 // Linux-only syscalls: utimensat with a descriptor, and raw fcntl OFD lock
@@ -188,3 +190,23 @@ func statDev(st *syscall.Stat_t) uint64 { return uint64(st.Dev) }
 
 // statNlink returns the hard link count.
 func statNlink(st *syscall.Stat_t) uint32 { return uint32(st.Nlink) }
+
+// statfsPath reads the capacity fields of the filesystem hosting path. The
+// path is followed the way statfs(2) follows it, because the view is asking
+// about the filesystem its source side would name directly.
+func statfsPath(path string) (proto.Statfs, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return proto.Statfs{}, err
+	}
+	return proto.Statfs{
+		Bsize:   uint32(st.Bsize),
+		Frsize:  uint32(st.Frsize),
+		Blocks:  st.Blocks,
+		Bfree:   st.Bfree,
+		Bavail:  st.Bavail,
+		Files:   st.Files,
+		Ffree:   st.Ffree,
+		Namelen: uint32(st.Namelen),
+	}, nil
+}

@@ -112,6 +112,7 @@ func TestFxRespDecode__RoundTripsEveryKind(t *testing.T) {
 		{ID: 3, Kind: KErr, Err: "no such file"},
 		{ID: 4, Kind: KLink, Data: []byte("target")},
 		{ID: 5, Kind: KStat, Attr: Attr{Mode: SIFDIR | 0o755, Ino: 42}},
+		{ID: 6, Kind: KStatfs, Statfs: Statfs{Bsize: 4096, Frsize: 65536, Blocks: 99, Bfree: 50, Bavail: 40, Files: 30, Ffree: 20, Namelen: 255}},
 	}
 	for _, want := range cases {
 		got, err := DecodeFxResp(want.Encode())
@@ -130,6 +131,34 @@ func TestFxRespDecode__RoundTripsEveryKind(t *testing.T) {
 		if want.Kind == KErr && got.Err != "no such file" {
 			t.Errorf("error text lost: %q", got.Err)
 		}
+		if want.Kind == KStatfs && got.Statfs != want.Statfs {
+			t.Errorf("capacity lost: %+v, want %+v", got.Statfs, want.Statfs)
+		}
+	}
+}
+
+func TestFxStatfs__RoundTripsRequestPathAndCapacityFields(t *testing.T) {
+	req := &FxReq{ID: 31, Op: FxStatfs, Path: "/data"}
+	gotReq, err := DecodeFxReq(req.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotReq.Op != FxStatfs || gotReq.Path != "/data" {
+		t.Fatalf("request lost: %+v", gotReq)
+	}
+
+	want := Statfs{
+		Bsize: 4096, Frsize: 65536,
+		Blocks: 1<<40 + 3, Bfree: 1<<39 + 5, Bavail: 1<<38 + 7,
+		Files: 1<<30 + 11, Ffree: 1<<29 + 13, Namelen: 143,
+	}
+	resp := &FxResp{ID: 31, Kind: KStatfs, Statfs: want}
+	got, err := DecodeFxResp(resp.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != 31 || got.Kind != KStatfs || got.Statfs != want {
+		t.Fatalf("capacity fields lost: %+v, want %+v", got.Statfs, want)
 	}
 }
 

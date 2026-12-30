@@ -144,3 +144,5 @@ func fillHostTimes(a *proto.Attr, st *syscall.Stat_t) {
 	a.Mtime, a.MtimeNsec = st.Mtimespec.Sec, uint32(st.Mtimespec.Nsec)
 	a.Ctime, a.CtimeNsec = st.Ctimespec.Sec, uint32(st.Ctimespec.Nsec)
 }
+
+func statfsFile(*os.File) (proto.Statfs, error) { return proto.Statfs{}, syscall.ENOSYS }
