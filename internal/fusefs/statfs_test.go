@@ -324,8 +324,12 @@ func TestStatfs__OpenHandleKeepsSourceWhenPathBecomesLocal(t *testing.T) {
 
 	mustHostDir(t, dataPath)
 	mustHostFile(t, filepath.Join(dataPath, "local.txt"), "local", 0o644)
-	if err := root.state.installTree(dataPath, filepath.Dir(dataPath), "", false); err != nil {
+	installed, err := root.state.installTree(dataPath, filepath.Dir(dataPath), "", false)
+	if err != nil {
 		t.Fatalf("install local tree at %s: %v", dataPath, err)
+	}
+	if !installed {
+		t.Fatalf("install local tree at %s = not installed", dataPath)
 	}
 	if got := root.state.route(dataPath).kind; got != sourceHost {
 		t.Fatalf("route after local install = %v, want sourceHost", got)
