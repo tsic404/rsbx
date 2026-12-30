@@ -106,6 +106,13 @@ func (n *Node) observeBegin(op string) func(syscall.Errno) {
 	return n.state.observe.begin(op)
 }
 
+func (h *handle) observeBegin(op string) func(syscall.Errno) {
+	if h == nil || h.state == nil {
+		return func(syscall.Errno) {}
+	}
+	return h.state.observe.begin(op)
+}
+
 func opCategory(op string) string {
 	switch op {
 	case "lookup", "getattr", "readdir", "readlink":
