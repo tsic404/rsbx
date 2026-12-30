@@ -58,7 +58,11 @@ type Pattern struct {
 type Set struct {
 	rules    []Rule
 	patterns []Pattern
-	warnings []string
+	// resolvers are implicit single-file positive rules (/etc/hosts and
+	// /etc/resolv.conf). They are read-only local content but not trees: they
+	// have no directory descriptor and must not be opened as tree roots.
+	resolvers []string
+	warnings  []string
 }
 
 // New expands globs and validates that each entry is absolute. Missing entries
@@ -413,7 +417,12 @@ func (s *Set) WithReadOnly(ro map[string]bool) *Set {
 		out = append(out, r)
 	}
 	sortRules(out)
-	return &Set{rules: out, patterns: s.patterns, warnings: append([]string(nil), s.warnings...)}
+	return &Set{
+		rules:     out,
+		patterns:  s.patterns,
+		resolvers: append([]string(nil), s.resolvers...),
+		warnings:  append([]string(nil), s.warnings...),
+	}
 }
 
 // Match reports whether p belongs to a local tree, and whether it is read-only.
@@ -422,6 +431,11 @@ func (s *Set) Match(p string) (local, readOnly bool) {
 		return false, false
 	}
 	clean := filepath.Clean(p)
+	for _, resolver := range s.resolvers {
+		if clean == resolver {
+			return true, true
+		}
+	}
 	for _, r := range s.rules {
 		if clean == r.Prefix || strings.HasPrefix(clean, r.Prefix+"/") {
 			return true, r.ReadOnly
@@ -502,7 +516,12 @@ func (s *Set) WithResolvedAnchors() *Set {
 			patterns[i].AnchorResolved = real
 		}
 	}
-	return &Set{rules: s.rules, patterns: patterns, warnings: append([]string(nil), s.warnings...)}
+	return &Set{
+		rules:     s.rules,
+		patterns:  patterns,
+		resolvers: append([]string(nil), s.resolvers...),
+		warnings:  append([]string(nil), s.warnings...),
+	}
 }
 
 // WithPatterns returns the set with additional glob rules. It is used where a
@@ -513,7 +532,12 @@ func (s *Set) WithPatterns(patterns []Pattern) *Set {
 	if s == nil {
 		return &Set{patterns: mergePatterns(nil, patterns)}
 	}
-	return &Set{rules: s.rules, patterns: mergePatterns(s.patterns, patterns), warnings: append([]string(nil), s.warnings...)}
+	return &Set{
+		rules:     s.rules,
+		patterns:  mergePatterns(s.patterns, patterns),
+		resolvers: append([]string(nil), s.resolvers...),
+		warnings:  append([]string(nil), s.warnings...),
+	}
 }
 
 // Patterns returns the configured globs, in first-seen order.
@@ -531,4 +555,52 @@ func (s *Set) Warnings() []string {
 		return nil
 	}
 	return append([]string(nil), s.warnings...)
+}
+
+// DefaultResolverPaths are the resolver files that localize by default. They
+// are single files: matching is exact, never a subtree.
+func DefaultResolverPaths() []string {
+	return []string{"/etc/hosts", "/etc/resolv.conf"}
+}
+
+// WithResolvers returns the set with the named implicit resolver paths added.
+func (s *Set) WithResolvers(paths []string) *Set {
+	if s == nil {
+		s = &Set{}
+	}
+	return &Set{
+		rules:     s.rules,
+		patterns:  s.patterns,
+		resolvers: mergeResolvers(s.resolvers, paths),
+		warnings:  append([]string(nil), s.warnings...),
+	}
+}
+
+// Resolvers returns the implicit resolver paths in canonical order.
+func (s *Set) Resolvers() []string {
+	if s == nil {
+		return nil
+	}
+	return append([]string(nil), s.resolvers...)
+}
+
+func mergeResolvers(a, b []string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	var out []string
+	for _, list := range [][]string{a, b} {
+		for _, p := range list {
+			p = strings.TrimSpace(p)
+			if p == "" || !strings.HasPrefix(p, "/") {
+				continue
+			}
+			p = filepath.Clean(p)
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

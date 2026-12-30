@@ -63,6 +63,10 @@ type Layout struct {
 	Remote Remote
 	// Local contains explicit writable or read-only host configuration trees.
 	Local LocalPaths
+	// ResolverPaths are implicit read-only resolver files (/etc/hosts and
+	// /etc/resolv.conf). Unlike Local trees they are single files whose client
+	// symlink chain is followed at access time.
+	ResolverPaths []string
 	// GlobRoots names the local prefixes a configured glob selected rather
 	// than a literal entry. Only these may be addressed by name after the
 	// session starts; a literal root keeps the inode it was validated against
@@ -325,6 +329,12 @@ func (n *Node) lookupBacking(p string) (backing, syscall.Errno) {
 		} else {
 			src.readOnly = src.readOnly || n.state.protected[[2]uint64{attr.Dev, attr.Ino}]
 		}
+	case sourceResolver:
+		attr, errno := resolverStat(p)
+		if errno != 0 {
+			return backing{}, errno
+		}
+		src.attr = attr
 	case sourceRemote:
 		sent := n.state.beginRequest()
 		attr, created, volatile, errno := n.remoteStat(p)
@@ -363,6 +373,8 @@ func (n *Node) newEntry(ctx context.Context, p string, src backing, out *fuse.En
 	switch src.kind {
 	case sourceHost:
 		inoN = identityIno("host", src.attr, p)
+	case sourceResolver:
+		inoN = identityIno("resolver", src.attr, p)
 	case sourceRemote:
 		inoN = remoteIno(src.attr, p)
 	case sourceUnion:
@@ -383,7 +395,9 @@ func (n *Node) newEntry(ctx context.Context, p string, src backing, out *fuse.En
 	// the daemon is retained by the view instead, which drops its results when
 	// the connection dies; the kernel is told nothing, so it asks again every
 	// time and the view decides whether a request is needed.
-	if !remoteDerived(src) && src.readOnly {
+	// Resolver files follow a client path that can change between lookups, so
+	// the kernel is told nothing and every access asks this view again.
+	if !remoteDerived(src) && src.readOnly && src.kind != sourceResolver {
 		out.SetEntryTimeout(EntryRetention)
 		out.SetAttrTimeout(EntryRetention)
 	}
@@ -525,6 +539,12 @@ func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		}
 		out.Attr = attrOfRemote(attr, identityIno("host", attr, p))
 		out.SetTimeout(EntryRetention)
+	case sourceResolver:
+		attr, errno := resolverStat(p)
+		if errno != 0 {
+			return errno
+		}
+		out.Attr = attrOfRemote(attr, identityIno("resolver", attr, p))
 	case sourceRemote, sourceUnion:
 		if n.src.kind == sourceUnion && n.src.attr.Ino == 0 {
 			out.Attr = attrOfRemote(n.src.attr, ino(p))
@@ -611,7 +631,10 @@ type handle struct {
 	// O_APPEND and a positioned write is sent with Offset -1.
 	appendOnly bool
 	readOnly   bool
-	listed     bool
+	// resolver marks a handle opened for an implicit resolver file; its inode
+	// identity uses the resolver domain so fstat agrees with lookup.
+	resolver bool
+	listed   bool
 	// phantom marks a handle for a sandbox-reserved bind target: the launcher
 	// mounts a real file there, so the daemon is never consulted.
 	phantom bool
@@ -666,6 +689,8 @@ func (n *Node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 			return nil, 0, errnoFromErr(err)
 		}
 		h = &handle{fd: fd, base: n.src.attr, readOnly: n.src.readOnly}
+	case sourceResolver:
+		return nil, 0, syscall.ENOTDIR
 	case sourceSynthetic:
 		h = &handle{phantom: true, base: n.src.attr, readOnly: true}
 	default:
@@ -695,6 +720,11 @@ func (h *handle) loadEntries() syscall.Errno {
 		if err != nil {
 			return errnoFromErr(err)
 		}
+		// A local directory that contains an exclusion boundary is only a
+		// partial answer: entries the decision assigns elsewhere must not be
+		// listed from this side, and the daemon's side is merged below through
+		// the overlay.
+		boundary := h.state.hasExclusionBelow(h.path)
 		entries = make([]proto.DirEntry, len(local))
 		keep := 0
 		for _, entry := range local {
@@ -706,11 +736,7 @@ func (h *handle) loadEntries() syscall.Errno {
 				mode = proto.SIFLNK
 			}
 			child := proto.DirEntry{Name: entry.Name(), Mode: mode}
-			if h.state.hasExclusionBelow(h.path) {
-				// An exclusion under this directory hands those names to the
-				// daemon. A local entry the decision no longer claims must not
-				// be listed from this side, or it would hide the daemon's
-				// entry of the same name.
+			if boundary {
 				if h.state.route(path.Join(h.path, child.Name)).kind != sourceHost {
 					continue
 				}
@@ -719,7 +745,7 @@ func (h *handle) loadEntries() syscall.Errno {
 			keep++
 		}
 		entries = entries[:keep]
-		if h.state.hasExclusionBelow(h.path) {
+		if boundary {
 			remote, errno := h.remoteEntries()
 			if errno != 0 {
 				return errno
@@ -1010,6 +1036,18 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fh fs.FileHandle, openFl
 			return nil, 0, errnoFromErr(err)
 		}
 		return &handle{fd: fd, path: p, lay: n.lay, base: n.src.attr, readOnly: n.src.readOnly, readOnlyOpen: !writes, appendOnly: flags&uint32(os.O_APPEND) != 0}, 0, 0
+	case sourceResolver:
+		if writes {
+			return nil, 0, syscall.EROFS
+		}
+		if flags&uint32(syscall.O_DIRECTORY) != 0 {
+			return nil, 0, syscall.ENOTDIR
+		}
+		fd, err := os.Open(p)
+		if err != nil {
+			return nil, 0, errnoFromErr(err)
+		}
+		return &handle{fd: fd, path: p, lay: n.lay, base: n.src.attr, readOnly: true, readOnlyOpen: true, resolver: true}, 0, 0
 	case sourceSynthetic:
 		if writes {
 			return nil, 0, syscall.EROFS
@@ -1505,7 +1543,13 @@ func (h *handle) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
 			return errnoFromErr(err)
 		}
 		attr := hostAttr(fi)
-		out.Attr = attrOfRemote(attr, identityIno("host", attr, h.path))
+		domain := "host"
+		if h.resolver {
+			domain = "resolver"
+			attr.Mode = proto.SIFREG | attr.Mode&0o7777
+			attr.Nlink = 1
+		}
+		out.Attr = attrOfRemote(attr, identityIno(domain, attr, h.path))
 		return 0
 	}
 	if h.rhandle != 0 {
@@ -1671,7 +1715,7 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 		}
 		defer host.close()
 		return n.newEntry(ctx, p, backing{kind: sourceHost, attr: host.attr, tree: r.tree}, out), 0
-	case sourceUnion, sourceLink:
+	case sourceUnion, sourceLink, sourceResolver:
 		return nil, syscall.EROFS
 	}
 	if errno := n.metaErr(&proto.FxReq{Op: proto.FxMkdir, Path: p, Mode: mode, Arg: strconv.FormatUint(uint64(mode), 10)}); errno != 0 {
@@ -1936,7 +1980,7 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 // longer holds everything under its name, so moving or unlinking it would
 // strand the daemon-owned entries beneath it.
 func (n *Node) boundaryErrno(p string, r route) syscall.Errno {
-	if r.kind != sourceHost || r.tree == nil || !n.state.hasExclusionBelow(p) {
+	if r.kind != sourceHost || r.tree == nil || !n.state.hasExclusionBelow(p) && !n.state.hasResolverBelow(p) {
 		return 0
 	}
 	host, owned, err := n.state.resolveHost(p, r)

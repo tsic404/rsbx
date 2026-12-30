@@ -84,6 +84,14 @@ func Validate(spec Spec) error {
 			return fmt.Errorf("workspace seed %s overlaps local tree %s: private local material must not be sent to the daemon", spec.Seed, tree)
 		}
 	}
+	for _, resolver := range spec.Local.Resolvers() {
+		if within(spec.Path, resolver) || within(resolver, spec.Path) {
+			return fmt.Errorf("workspace %s overlaps local resolver %s: a task workspace belongs to the daemon's tree, not to this machine", spec.Path, resolver)
+		}
+		if spec.Seed != "" && overlaps(spec.Seed, resolver) {
+			return fmt.Errorf("workspace seed %s overlaps local resolver %s: private local material must not be sent to the daemon", spec.Seed, resolver)
+		}
+	}
 	// A glob that matched nothing at startup can still match this workspace or
 	// its subtree once the task directory exists. The view would then route
 	// part of the daemon's tree to this machine after initialization, so the

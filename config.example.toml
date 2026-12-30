@@ -103,6 +103,16 @@ read_only_paths = []
 # without a positive local rule is not affected.
 # exclude_paths = ["/tasks/*/home/skills"]
 
+# By default the client's /etc/hosts and /etc/resolv.conf are served from this
+# machine as read-only resolver files, so name resolution inside the sandbox
+# matches the local shell instead of the daemon's /etc. They compete with
+# paths/read_only_paths/exclude_paths by longest path prefix; an exclusion at
+# the file's own path keeps that file on the daemon, while a shallower exclusion
+# does not override the more specific resolver rule. A symlink at either
+# entry is followed on this machine and presented as a read-only regular file.
+# Set false to leave both files to the daemon.
+localize_resolver = true
+
 # There is no [remote] table and no daemon-side root. rsbxd runs on the remote
 # host and its / is that machine's own root: a path you see in the sandbox is a
 # path the daemon can open, sent verbatim.

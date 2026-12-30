@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -49,6 +50,45 @@ func TestParseSampleConfig__PopulatesDaemonAndLocalFields(t *testing.T) {
 func TestParseUnknownKey__ReturnsError(t *testing.T) {
 	if _, err := Parse("[local]\nnope = \"x\"\n"); err == nil {
 		t.Fatal("unknown key accepted")
+	}
+}
+
+func TestLocalizeResolver__DefaultsTrueAndAcceptsBoolean(t *testing.T) {
+	cfg, err := Parse("[local]\nentry = \"/bin/sh\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Local.LocalizeResolver {
+		t.Fatal("localize_resolver is false when omitted")
+	}
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"true", true},
+		{"false", false},
+	} {
+		cfg, err := Parse("[local]\nlocalize_resolver = " + tc.raw + "\n")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.raw, err)
+		}
+		if cfg.Local.LocalizeResolver != tc.want {
+			t.Errorf("localize_resolver = %v, want %v", cfg.Local.LocalizeResolver, tc.want)
+		}
+	}
+}
+
+func TestLocalizeResolver__RejectsNonBooleanNamingFieldAndValue(t *testing.T) {
+	for _, raw := range []string{"\"no\"", "1", "yes"} {
+		_, err := Parse("[local]\nlocalize_resolver = " + raw + "\n")
+		if err == nil {
+			t.Fatalf("%s accepted", raw)
+		}
+		for _, want := range []string{"line 2", "local.localize_resolver", strconv.Quote(strings.TrimSpace(raw)), "expected true or false"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s error %q does not contain %q", raw, err, want)
+			}
+		}
 	}
 }
 
