@@ -537,8 +537,6 @@ func (n *Node) hostMetadata() (*hostObject, bool, syscall.Errno) {
 }
 
 func (n *Node) Readdir(ctx context.Context) (stream fs.DirStream, errno syscall.Errno) {
-	done := n.observeBegin("readdir")
-	defer func() { done(errno) }()
 	f, _, errno := n.OpendirHandle(ctx, uint32(os.O_RDONLY))
 	if errno != 0 {
 		return nil, errno
@@ -784,10 +782,16 @@ func (n *Node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 	return h, 0, 0
 }
 
-func (h *handle) loadEntries() syscall.Errno {
+func (h *handle) loadEntries() (errno syscall.Errno) {
 	if h.listed {
 		return 0
 	}
+	// The kernel opens a directory through OpendirHandle and walks it with
+	// Readdirent, so Node.Readdir never runs on a mount. Measuring the listing
+	// at load time records readdir on both paths once, however many entries
+	// Readdirent hands out.
+	done := h.observeBegin("readdir")
+	defer func() { done(errno) }()
 	var entries []proto.DirEntry
 	if h.fd != nil {
 		local, err := h.fd.ReadDir(-1)

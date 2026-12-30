@@ -1,9 +1,11 @@
 package fusefs
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -70,6 +72,17 @@ func TestFuseObserver__WritesJSONWhenMountCloses(t *testing.T) {
 	daemonFile(t, remote.mappedRemote, "/skills/a", []byte("alpha"), 0o644)
 	node, _ := lookupNode(t, root, "/skills/a")
 	_ = readAllFromNode(t, node)
+	dir, _ := lookupNode(t, root, "/skills")
+	stream, errno := dir.Readdir(context.Background())
+	if errno != 0 {
+		t.Fatalf("readdir: %v", errno)
+	}
+	for stream.HasNext() {
+		if _, errno := stream.Next(); errno != 0 {
+			t.Fatalf("readdir entry: %v", errno)
+		}
+	}
+	stream.Close()
 	if err := root.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -84,20 +97,88 @@ func TestFuseObserver__WritesJSONWhenMountCloses(t *testing.T) {
 	if len(doc.Phases) == 0 {
 		t.Fatal("observation contains no startup phases")
 	}
-	found := map[string]string{}
+	found := map[string]ObservedOp{}
 	for _, phase := range doc.Phases {
 		for _, op := range phase.Ops {
-			found[op.Op] = op.Category
 			if op.Count == 0 {
 				t.Fatalf("op %s has zero count", op.Op)
 			}
+			combined := found[op.Op]
+			combined.Op = op.Op
+			combined.Category = op.Category
+			combined.Count += op.Count
+			combined.Errors += op.Errors
+			combined.TotalNanos += op.TotalNanos
+			combined.MaxNanos = max(combined.MaxNanos, op.MaxNanos)
+			found[op.Op] = combined
 		}
 	}
-	if found["lookup"] != "metadata" {
-		t.Fatalf("lookup category = %q", found["lookup"])
+	if found["lookup"].Category != "metadata" {
+		t.Fatalf("lookup category = %q", found["lookup"].Category)
 	}
-	if found["read"] != "content" {
-		t.Fatalf("read category = %q", found["read"])
+	if found["read"].Category != "content" {
+		t.Fatalf("read category = %q", found["read"].Category)
+	}
+	if readdir := found["readdir"]; readdir.Category != "metadata" || readdir.Count != 1 || readdir.Errors != 0 || readdir.TotalNanos < 0 {
+		t.Fatalf("readdir observation = %+v", readdir)
+	}
+}
+
+// The kernel opens a mounted directory through OpendirHandle and pulls entries
+// from Readdirent, so Node.Readdir never runs on a real mount. The listing must
+// still appear as one readdir with readable latency and result.
+func TestFuseObserver__KernelDirectoryWalkRecordsReaddir(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "observation.json")
+	t.Setenv(observeEnv, path)
+	root, remote := sourceRoot(t, &Layout{})
+	daemonFile(t, remote, "/proj/one", []byte("1"), 0o644)
+	daemonFile(t, remote, "/proj/two", []byte("2"), 0o644)
+	node, _ := lookupNode(t, root, "/proj")
+	fh, _, errno := node.OpendirHandle(context.Background(), uint32(os.O_RDONLY))
+	if errno != 0 {
+		t.Fatalf("opendir: %v", errno)
+	}
+	h := fh.(*handle)
+	var names []string
+	for {
+		entry, errno := h.Readdirent(context.Background())
+		if errno != 0 {
+			t.Fatalf("readdirent: %v", errno)
+		}
+		if entry == nil {
+			break
+		}
+		names = append(names, entry.Name)
+	}
+	h.Release(context.Background())
+	if !slices.Equal(names, []string{"one", "two"}) {
+		t.Fatalf("listing = %v, want [one two]", names)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("observation file: %v", err)
+	}
+	var doc FuseObservation
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	readdir := ObservedOp{}
+	for _, phase := range doc.Phases {
+		for _, op := range phase.Ops {
+			if op.Op == "readdir" {
+				readdir.Category = op.Category
+				readdir.Count += op.Count
+				readdir.Errors += op.Errors
+				readdir.TotalNanos += op.TotalNanos
+				readdir.MaxNanos = max(readdir.MaxNanos, op.MaxNanos)
+			}
+		}
+	}
+	if readdir.Category != "metadata" || readdir.Count != 1 || readdir.Errors != 0 || readdir.TotalNanos < 0 || readdir.MaxNanos < 0 {
+		t.Fatalf("readdir observation = %+v", readdir)
 	}
 }
 
@@ -146,6 +227,8 @@ func TestFuseObserverEnv__AcceptsValidBucket(t *testing.T) {
 
 func TestObserveBeginWithoutState__IsNoop(t *testing.T) {
 	done := (&Node{}).observeBegin("lookup")
+	done(0)
+	done = (&handle{}).observeBegin("readdir")
 	done(0)
 	root := &Node{state: newMountState(&Layout{})}
 	done = root.observeBegin("lookup")
