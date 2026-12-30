@@ -56,6 +56,19 @@ const (
 	// from results it obtained before. The payload carries the epoch the view
 	// must adopt; replies stamped with an older epoch are not retainable.
 	TInvalidate = 0x23
+	// TWatch is client -> daemon on a session filesystem connection: the
+	// absolute paths whose remote changes should be reported to this session.
+	TWatch = 0x24
+	// TWatchEvent is daemon -> client: a watcher invalidation or failure for
+	// the session's remote content cache.
+	TWatchEvent = 0x25
+)
+
+const (
+	// WatchInvalidate carries the names whose remote state changed.
+	WatchInvalidate = 0
+	// WatchFailure reports that the watcher can no longer observe its targets.
+	WatchFailure = 1
 )
 
 const (
@@ -817,6 +830,77 @@ func DecodeInvalidate(p []byte) (uint64, []string, error) {
 		return 0, nil, d.Err
 	}
 	return epoch, names, nil
+}
+
+// WatchPayload builds the TWatch payload: the absolute paths (or patterns) a
+// session asks the daemon to watch for remote changes.
+func WatchPayload(targets []string) []byte {
+	var e Enc
+	e.U32(uint32(len(targets)))
+	for _, target := range targets {
+		e.Str(target)
+	}
+	return e.B
+}
+
+// DecodeWatch reads a TWatch payload.
+func DecodeWatch(p []byte) ([]string, error) {
+	d := &Dec{B: p}
+	n := int(d.U32())
+	// A count larger than the remaining bytes cannot be a real list; reject it
+	// before allocating instead of letting a bad frame request a huge slice.
+	if d.Err != nil || n < 0 || n > len(p) {
+		if d.Err != nil {
+			return nil, d.Err
+		}
+		return nil, fmt.Errorf("watch target count out of range")
+	}
+	var targets []string
+	for i := 0; i < n && d.Err == nil; i++ {
+		targets = append(targets, d.Str())
+	}
+	if d.Err != nil {
+		return nil, d.Err
+	}
+	if d.Off != len(p) {
+		return nil, fmt.Errorf("watch payload contains trailing bytes")
+	}
+	return targets, nil
+}
+
+// WatchEventPayload builds the TWatchEvent payload for one watcher delivery.
+func WatchEventPayload(kind byte, names []string) []byte {
+	var e Enc
+	e.U8(kind)
+	e.U32(uint32(len(names)))
+	for _, name := range names {
+		e.Str(name)
+	}
+	return e.B
+}
+
+// DecodeWatchEvent reads a TWatchEvent payload.
+func DecodeWatchEvent(p []byte) (byte, []string, error) {
+	d := &Dec{B: p}
+	kind := d.U8()
+	n := int(d.U32())
+	if d.Err != nil || n < 0 || n > len(p) {
+		if d.Err != nil {
+			return 0, nil, d.Err
+		}
+		return 0, nil, fmt.Errorf("watch event name count out of range")
+	}
+	var names []string
+	for i := 0; i < n && d.Err == nil; i++ {
+		names = append(names, d.Str())
+	}
+	if d.Err != nil {
+		return 0, nil, d.Err
+	}
+	if d.Off != len(p) {
+		return 0, nil, fmt.Errorf("watch event payload contains trailing bytes")
+	}
+	return kind, names, nil
 }
 
 func ParseExit(p []byte) int {

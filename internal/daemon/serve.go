@@ -3,6 +3,7 @@ package daemon
 import (
 	"net"
 	"sync"
+	"time"
 
 	"rsbx/internal/fsremote"
 	"rsbx/internal/proto"
@@ -72,6 +73,15 @@ func (s *Server) serveFS(c net.Conn, first proto.Frame) {
 		fs.UseSession(sess)
 	}
 	var sub *sessionSub
+	var watcher *fsWatcher
+	defer func() {
+		// Expire any pending watcher frame write so Stop cannot block on a peer
+		// that is still connected but no longer reading.
+		_ = c.SetWriteDeadline(time.Now())
+		if watcher != nil {
+			watcher.Stop()
+		}
+	}()
 	if sess != nil {
 		// The subscription write shares the reply mutex, so an announcement and
 		// the replies around it keep their order on this connection.
@@ -96,12 +106,30 @@ func (s *Server) serveFS(c net.Conn, first proto.Frame) {
 		}
 	}
 	for {
-		if f.Type == proto.TFxReq {
+		switch f.Type {
+		case proto.TFxReq:
 			req, err := proto.DecodeFxReq(f.Payload)
 			if err != nil {
-				break
+				goto done
 			}
 			dispatch(req)
+		case proto.TWatch:
+			targets, err := proto.DecodeWatch(f.Payload)
+			if err == nil {
+				if watcher != nil {
+					watcher.Stop()
+					watcher = nil
+				}
+				if len(targets) > 0 {
+					watcher = startFSWatcher(targets,
+						func(names []string) bool {
+							return writeFrame(proto.TWatchEvent, proto.WatchEventPayload(proto.WatchInvalidate, names))
+						},
+						func(reason string) {
+							writeFrame(proto.TWatchEvent, proto.WatchEventPayload(proto.WatchFailure, []string{reason}))
+						})
+				}
+			}
 		}
 		var err2 error
 		f, err2 = proto.ReadFrame(c)
@@ -109,6 +137,7 @@ func (s *Server) serveFS(c net.Conn, first proto.Frame) {
 			break
 		}
 	}
+done:
 	// The connection is gone: cancel waiting operations (which unblocks any
 	// FxSetlkw handlers) and wait for in-flight handlers to settle so locks and
 	// descriptors are not torn down under them.

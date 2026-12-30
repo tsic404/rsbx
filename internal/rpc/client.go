@@ -162,6 +162,14 @@ type FS struct {
 	// it before its first request, so the daemon can announce that session's
 	// command starts to the views that answer for it.
 	session string
+	// watchTargets are the paths the daemon should watch for this session's
+	// remote content cache. They are sent right after the session frame on
+	// every connection, so a reconnect re-establishes the watcher.
+	watchTargets []string
+	// onWatch receives names whose remote state changed; onWatchFailure runs
+	// when the daemon can no longer observe them.
+	onWatch        []func([]string)
+	onWatchFailure []func()
 	// epoch is the newest mutation epoch this client has adopted. A reply
 	// stamped with an older one was produced before a command the view has
 	// already been told about, so it is not retainable.
@@ -243,6 +251,31 @@ func (c *FS) debugNote(req *proto.FxReq, resp *proto.FxResp) {
 func (c *FS) SetSession(token string) {
 	c.mu.Lock()
 	c.session = token
+	c.mu.Unlock()
+}
+
+// SetWatchTargets names the paths the daemon should watch for this client's
+// session. Like the session token it must be configured before the connection
+// is opened; every later connection repeats the request.
+func (c *FS) SetWatchTargets(targets []string) {
+	c.mu.Lock()
+	c.watchTargets = append([]string(nil), targets...)
+	c.mu.Unlock()
+}
+
+// OnWatch registers fn to run with the names the daemon watcher reports as
+// changed.
+func (c *FS) OnWatch(fn func([]string)) {
+	c.mu.Lock()
+	c.onWatch = append(c.onWatch, fn)
+	c.mu.Unlock()
+}
+
+// OnWatchFailure registers fn to run when the daemon watcher fails, so the
+// view can drop its content cache and fall back to direct remote reads.
+func (c *FS) OnWatchFailure(fn func()) {
+	c.mu.Lock()
+	c.onWatchFailure = append(c.onWatchFailure, fn)
 	c.mu.Unlock()
 }
 
@@ -380,6 +413,7 @@ func (c *FS) register() (chan fxResult, uint32, net.Conn, uint64, error) {
 			return nil, 0, nil, 0, fmt.Errorf("rsbx: connect to daemon: %w", err)
 		}
 		session := c.session
+		watchTargets := c.watchTargets
 		c.mu.Unlock()
 		// The session frame must precede the first request on this connection,
 		// so it is written under the same lock request writers take before the
@@ -391,6 +425,15 @@ func (c *FS) register() (chan fxResult, uint32, net.Conn, uint64, error) {
 			if werr != nil {
 				conn.Close()
 				return nil, 0, nil, 0, fmt.Errorf("rsbx: open session connection: %w", werr)
+			}
+		}
+		if len(watchTargets) != 0 {
+			c.wmu.Lock()
+			werr := proto.WriteFrame(conn, proto.TWatch, proto.WatchPayload(watchTargets))
+			c.wmu.Unlock()
+			if werr != nil {
+				conn.Close()
+				return nil, 0, nil, 0, fmt.Errorf("rsbx: open session watcher: %w", werr)
 			}
 		}
 		c.mu.Lock()
@@ -431,6 +474,13 @@ func (c *FS) readLoop(conn net.Conn, gen uint64) {
 			epoch, names, derr := proto.DecodeInvalidate(f.Payload)
 			if derr == nil {
 				c.adoptEpoch(epoch, names)
+			}
+			continue
+		}
+		if f.Type == proto.TWatchEvent {
+			kind, names, derr := proto.DecodeWatchEvent(f.Payload)
+			if derr == nil {
+				c.deliverWatch(kind, names)
 			}
 			continue
 		}
@@ -480,6 +530,32 @@ func (c *FS) adoptEpoch(epoch uint64, names []string) {
 		return
 	}
 	for _, fn := range callbacks {
+		fn(names)
+	}
+}
+
+// deliverWatch hands a watcher delivery to its listeners after the lock is
+// released, so a callback may call back into the client.
+func (c *FS) deliverWatch(kind byte, names []string) {
+	c.mu.Lock()
+	var watch []func([]string)
+	var failure []func()
+	if kind == proto.WatchFailure {
+		failure = append([]func(){}, c.onWatchFailure...)
+	} else {
+		watch = append([]func([]string){}, c.onWatch...)
+	}
+	c.mu.Unlock()
+	if kind == proto.WatchFailure {
+		for _, fn := range failure {
+			fn()
+		}
+		return
+	}
+	if len(names) == 0 {
+		return
+	}
+	for _, fn := range watch {
 		fn(names)
 	}
 }
