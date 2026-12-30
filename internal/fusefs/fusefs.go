@@ -96,6 +96,9 @@ type Layout struct {
 	HostDirs map[string]bool
 	// SystemLinks supplies explicit structural sandbox links when needed.
 	SystemLinks map[string]string
+	// RemoteCache enables the ADR-010 option D session content cache when it
+	// names at least one target. A nil or empty policy leaves caching off.
+	RemoteCache *RemoteCachePolicy
 }
 
 // DynamicPattern is a glob rule evaluated at lookup time for paths that do
@@ -177,6 +180,13 @@ func NewRoot(l *Layout) *Node {
 	if notifier, ok := layout.Remote.(sessionForget); ok {
 		notifier.OnForget(state.forgetNames)
 	}
+	if watcher, ok := layout.Remote.(sessionWatch); ok {
+		if layout.RemoteCache != nil && len(layout.RemoteCache.Targets) > 0 {
+			watcher.SetWatchTargets(layout.RemoteCache.Targets)
+		}
+		watcher.OnWatch(state.watchInvalidated)
+		watcher.OnWatchFailure(state.watchBroken)
+	}
 	return &Node{lay: &layout, state: state, path: "/", src: backing{kind: sourceUnion, attr: proto.Attr{Mode: proto.SIFDIR | 0o555}, readOnly: true}}
 }
 
@@ -245,7 +255,9 @@ func attrOf(mode uint32, size uint64, ino uint64) fuse.Attr {
 	return a
 }
 
-func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (child *fs.Inode, errno syscall.Errno) {
+	done := n.observeBegin("lookup")
+	defer func() { done(errno) }()
 	p := path.Join(n.currentPath(), name)
 	// A path the configuration declares local may not fall through to the
 	// daemon when the rule cannot be applied: the daemon's same-named entry is
@@ -400,11 +412,15 @@ func (n *Node) remoteStat(p string) (proto.Attr, bool, bool, syscall.Errno) {
 		return proto.Attr{}, false, false, syscall.EIO
 	}
 	if errno := respErrno(resp); errno != 0 {
+		if errno == syscall.ENOENT || errno == syscall.ENOTDIR {
+			n.state.content.invalidate(p)
+		}
 		return proto.Attr{}, false, false, errno
 	}
 	if resp.Kind != proto.KStat {
 		return proto.Attr{}, false, false, syscall.EIO
 	}
+	n.state.content.reconcile(p, resp.Attr)
 	return resp.Attr, resp.Created, resp.Volatile, 0
 }
 
@@ -429,7 +445,9 @@ func (n *Node) hostMetadata() (*hostObject, bool, syscall.Errno) {
 	return host, true, 0
 }
 
-func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+func (n *Node) Readdir(ctx context.Context) (stream fs.DirStream, errno syscall.Errno) {
+	done := n.observeBegin("readdir")
+	defer func() { done(errno) }()
 	f, _, errno := n.OpendirHandle(ctx, uint32(os.O_RDONLY))
 	if errno != 0 {
 		return nil, errno
@@ -472,7 +490,9 @@ func (s *dirStream) Close() {
 	s.h.Release(context.Background())
 }
 
-func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) (errno syscall.Errno) {
+	done := n.observeBegin("getattr")
+	defer func() { done(errno) }()
 	if h, ok := f.(*handle); ok {
 		return n.handleGetattr(h, out)
 	}
@@ -530,7 +550,9 @@ func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 	return 0
 }
 
-func (n *Node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
+func (n *Node) Readlink(ctx context.Context) (data []byte, errno syscall.Errno) {
+	done := n.observeBegin("readlink")
+	defer func() { done(errno) }()
 	if n.src.kind == sourceHost || n.src.kind == sourceLink {
 		if kind(n.src.attr.Mode) != proto.SIFLNK {
 			return nil, syscall.EINVAL
@@ -594,6 +616,17 @@ type handle struct {
 	// intent. Closing it has no durability to wait for, so the implicit sync a
 	// close performs is skipped; an explicit fsync still reaches the daemon.
 	readOnlyOpen bool
+	// cachedBytes is a read-only handle's snapshot of cached remote content.
+	// An open handle keeps the bytes it opened with even if the path-level
+	// cache is later invalidated by the watcher or a remote replace.
+	cachedBytes []byte
+	// cacheEpoch is the session cache generation the bytes were taken under.
+	// A disconnect or watcher failure bumps it, turning later reads on this
+	// handle into an explicit failure instead of serving stale content.
+	cacheEpoch uint64
+	// cacheAttrs marks a handle whose metadata comes from the cached snapshot
+	// rather than a remote descriptor.
+	cacheAttrs bool
 }
 
 func (b *backing) hostWritable() bool {
@@ -902,6 +935,9 @@ func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	if h.phantom {
 		return 0
 	}
+	if h.cacheAttrs {
+		return 0
+	}
 	if h.fd != nil {
 		if err := h.fd.Sync(); err != nil {
 			switch {
@@ -949,7 +985,9 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 // opened with none of them has nothing a close-time sync could make durable.
 const writeFlags = uint32(os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND | os.O_CREATE)
 
-func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+func (n *Node) Open(ctx context.Context, flags uint32) (fh fs.FileHandle, openFlags uint32, errno syscall.Errno) {
+	done := n.observeBegin("open")
+	defer func() { done(errno) }()
 	writes := flags&writeFlags != 0
 	p := n.currentPath()
 	switch n.src.kind {
@@ -982,6 +1020,14 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	case sourceLink:
 		return nil, 0, syscall.ELOOP
 	}
+	if !writes && n.state != nil && kind(n.src.attr.Mode) == proto.SIFREG && n.state.cacheTarget(p) {
+		if h, openFlags, errno, handled := n.openCachedRemote(p, flags); handled {
+			if h == nil || errno != 0 {
+				return nil, 0, errno
+			}
+			return h, openFlags, errno
+		}
+	}
 	// Defer truncation until the opened descriptor's identity agrees with the
 	// inode Lookup returned. A racing pathname replacement is never corrupted.
 	h, _, errno := n.openRemote(p, flags&^uint32(os.O_TRUNC)|uint32(syscall.O_NOFOLLOW), 0)
@@ -994,9 +1040,13 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	}
 	if flags&uint32(os.O_TRUNC) != 0 {
 		// The length travels in Offset, the field the daemon truncates to.
-		if errno := n.metaErr(&proto.FxReq{Op: proto.FxFtruncate, Handle: h.rhandle, Offset: 0}); errno != 0 {
+		truncateErrno := n.metaErr(&proto.FxReq{Op: proto.FxFtruncate, Handle: h.rhandle, Offset: 0})
+		if n.state.cacheTarget(p) {
+			n.state.forgetPath(p)
+		}
+		if truncateErrno != 0 {
 			h.Release(ctx)
-			return nil, 0, errno
+			return nil, 0, truncateErrno
 		}
 	}
 	// Reads always reach the live daemon descriptor. Mmap capability, when the
@@ -1004,7 +1054,9 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	return h, fuse.FOPEN_DIRECT_IO, 0
 }
 
-func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64) (result fuse.ReadResult, errno syscall.Errno) {
+	done := n.observeBegin("read")
+	defer func() { done(errno) }()
 	h, ok := f.(*handle)
 	if !ok {
 		return nil, syscall.EBADF
@@ -1018,6 +1070,22 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 			return nil, errnoFromErr(err)
 		}
 		return fuse.ReadResultData(dest[:count]), 0
+	}
+	if h.cacheAttrs {
+		if h.state != nil && h.state.cacheEpoch() != h.cacheEpoch {
+			return nil, syscall.EIO
+		}
+		if off < 0 {
+			return nil, syscall.EINVAL
+		}
+		if off >= int64(len(h.cachedBytes)) {
+			return fuse.ReadResultData(nil), 0
+		}
+		end := int64(len(h.cachedBytes))
+		if off+int64(len(dest)) < end {
+			end = off + int64(len(dest))
+		}
+		return fuse.ReadResultData(h.cachedBytes[off:end]), 0
 	}
 	if h.rhandle == 0 {
 		return nil, syscall.EBADF
@@ -1040,7 +1108,9 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 	return fuse.ReadResultData(resp.Data), 0
 }
 
-func (n *Node) Write(ctx context.Context, f fs.FileHandle, data []byte, off int64) (uint32, syscall.Errno) {
+func (n *Node) Write(ctx context.Context, f fs.FileHandle, data []byte, off int64) (written uint32, errno syscall.Errno) {
+	done := n.observeBegin("write")
+	defer func() { done(errno) }()
 	h, ok := f.(*handle)
 	if !ok {
 		return 0, syscall.EBADF
@@ -1066,6 +1136,9 @@ func (n *Node) Write(ctx context.Context, f fs.FileHandle, data []byte, off int6
 	}
 	if h.rhandle == 0 {
 		return 0, syscall.EIO
+	}
+	if n.state != nil && n.state.cacheTarget(h.path) {
+		defer n.state.forgetPath(h.path)
 	}
 	// The daemon-side fd enforces O_APPEND itself; a positioned write is a
 	// pwrite on the same live descriptor. Chunks stay under the frame limit.
@@ -1243,7 +1316,9 @@ func (n *Node) setlk(f fs.FileHandle, owner uint64, lk *fuse.FileLock, flags uin
 	return syscall.EBADF
 }
 
-func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) (errno syscall.Errno) {
+	done := n.observeBegin("setattr")
+	defer func() { done(errno) }()
 	h, _ := f.(*handle)
 	if h != nil && h.phantom {
 		return syscall.EROFS
@@ -1356,6 +1431,9 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 			return syscall.ESTALE
 		}
 	}
+	if n.state != nil && h.path != "" && n.state.cacheTarget(h.path) {
+		defer n.state.forgetPath(h.path)
+	}
 	truncOp, chmodOp, utimesOp := byte(proto.FxFtruncate), byte(proto.FxFchmod), byte(proto.FxFutimes)
 	req := &proto.FxReq{Handle: h.rhandle}
 	if size, ok := in.GetSize(); ok {
@@ -1409,6 +1487,13 @@ func (n *Node) handleGetattr(h *handle, out *fuse.AttrOut) syscall.Errno {
 func (h *handle) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
 	if h.phantom {
 		out.Attr = attrOfRemote(h.base, ino(h.path))
+		return 0
+	}
+	if h.cacheAttrs {
+		if h.state != nil && h.state.cacheEpoch() != h.cacheEpoch {
+			return syscall.EIO
+		}
+		out.Attr = attrOfRemote(h.base, remoteIno(h.base, h.path))
 		return 0
 	}
 	if h.fd != nil {
@@ -1500,7 +1585,9 @@ func (n *Node) openRemote(p string, flags uint32, mode uint32) (*handle, uint64,
 	return h, remoteIno(resp.Attr, p), 0
 }
 
-func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
+func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (child *fs.Inode, fh fs.FileHandle, openFlags uint32, errno syscall.Errno) {
+	done := n.observeBegin("create")
+	defer func() { done(errno) }()
 	p := path.Join(n.currentPath(), name)
 	if errno := n.refreshDynamicErrno(p); errno != 0 {
 		return nil, nil, 0, errno
@@ -1536,7 +1623,9 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	return n.newEntry(ctx, p, backing{kind: sourceRemote, attr: h.base}, out), h, fuse.FOPEN_DIRECT_IO, 0
 }
 
-func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (child *fs.Inode, errno syscall.Errno) {
+	done := n.observeBegin("mkdir")
+	defer func() { done(errno) }()
 	p := path.Join(n.currentPath(), name)
 	if errno := n.refreshDynamicErrno(p); errno != 0 {
 		return nil, errno
@@ -1592,7 +1681,9 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	return n.newEntry(ctx, p, backing{kind: sourceRemote, attr: attr}, out), 0
 }
 
-func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
+func (n *Node) Unlink(ctx context.Context, name string) (errno syscall.Errno) {
+	done := n.observeBegin("unlink")
+	defer func() { done(errno) }()
 	p := path.Join(n.currentPath(), name)
 	if errno := n.refreshDynamicErrno(p); errno != 0 {
 		return errno
@@ -1633,7 +1724,9 @@ func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 	return 0
 }
 
-func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
+func (n *Node) Rmdir(ctx context.Context, name string) (errno syscall.Errno) {
+	done := n.observeBegin("rmdir")
+	defer func() { done(errno) }()
 	p := path.Join(n.currentPath(), name)
 	if errno := n.refreshDynamicErrno(p); errno != 0 {
 		return errno
@@ -1676,7 +1769,9 @@ func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	return 0
 }
 
-func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (child *fs.Inode, errno syscall.Errno) {
+	done := n.observeBegin("symlink")
+	defer func() { done(errno) }()
 	p := path.Join(n.currentPath(), name)
 	if errno := n.refreshDynamicErrno(p); errno != 0 {
 		return nil, errno
@@ -1714,7 +1809,9 @@ func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 	return n.newEntry(ctx, p, src, out), 0
 }
 
-func (n *Node) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+func (n *Node) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (child *fs.Inode, errno syscall.Errno) {
+	done := n.observeBegin("link")
+	defer func() { done(errno) }()
 	tn, ok := target.EmbeddedInode().Operations().(*Node)
 	if !ok {
 		return nil, syscall.EPERM
@@ -1767,7 +1864,9 @@ func (n *Node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 	}
 }
 
-func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
+func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) (errno syscall.Errno) {
+	done := n.observeBegin("rename")
+	defer func() { done(errno) }()
 	from := path.Join(n.currentPath(), name)
 	target, ok := newParent.EmbeddedInode().Operations().(*Node)
 	if !ok {

@@ -119,6 +119,11 @@ type mountState struct {
 	// order, so a fact learned by a later request is not overwritten by a reply
 	// to an earlier one.
 	seq uint64
+	// content is the session-exclusive remote content cache; nil unless the
+	// layout configures at least one cache target.
+	content *contentCache
+	// observe records per-phase FUSE round-trip evidence when enabled.
+	observe *fuseObserver
 }
 
 // positiveRule is one configured local tree rule. Depth counts path
@@ -163,6 +168,14 @@ type retainedListing struct {
 	at string
 }
 
+// sessionWatch is implemented by a Remote that can report remote changes for
+// this session's configured cache targets.
+type sessionWatch interface {
+	SetWatchTargets([]string)
+	OnWatch(func([]string))
+	OnWatchFailure(func())
+}
+
 func newMountState(l *Layout) *mountState {
 	s := &mountState{
 		objects: map[*hostObject]struct{}{}, assets: map[string]*asset{},
@@ -174,6 +187,12 @@ func newMountState(l *Layout) *mountState {
 		dirIDs:   map[string]dirFact{},
 	}
 	s.dynamic = append([]DynamicPattern(nil), l.DynamicLocal...)
+	if content, err := compileRemoteCache(l.RemoteCache); err != nil {
+		s.setError(err)
+	} else {
+		s.content = content
+	}
+	s.observe = newObserverFromEnv()
 	for _, ex := range l.ExcludePatterns {
 		if !path.IsAbs(ex.Path) {
 			s.setError(fmt.Errorf("exclude path %q is not absolute", ex.Path))
@@ -1055,6 +1074,11 @@ func (s *mountState) retainResolve(p string, src backing, created, volatile bool
 	if src.kind != sourceRemote && src.kind != sourceUnion {
 		return
 	}
+	// A fresh remote attribute that differs from the content cache snapshot
+	// means the cached bytes describe an older version. Drop the content entry
+	// before publishing the new attributes, so the following named read cannot
+	// pair new attributes with old bytes.
+	s.content.reconcile(p, src.attr)
 	now := time.Now()
 	s.cacheMu.Lock()
 	if sent.epoch != s.epoch {
@@ -1094,6 +1118,7 @@ func (s *mountState) forgetPath(p string) {
 	delete(s.resolved, p)
 	s.forgetListingLocked(path.Dir(p))
 	s.cacheMu.Unlock()
+	s.content.invalidate(p)
 }
 
 // forgetTree drops retained results at or below p, for a renamed or removed
@@ -1111,6 +1136,7 @@ func (s *mountState) forgetTree(p string) {
 		}
 	}
 	s.cacheMu.Unlock()
+	s.content.invalidateTree(p)
 }
 
 // retainedListing answers a directory enumeration for the inode the handle
@@ -1211,6 +1237,9 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 		if cur, exists := s.resolved[entry.name]; exists && cur.seq > sent.seq {
 			continue
 		}
+		// A listing is a fresh remote attribute set too: if it disagrees with a
+		// cached content snapshot, the cached bytes are from another version.
+		s.content.reconcile(entry.name, entry.src.attr)
 		s.resolved[entry.name] = retainedResult{
 			src:       entry.src,
 			until:     until,
@@ -1282,6 +1311,46 @@ func (s *mountState) invalidate() {
 	s.listings = map[dirID]retainedListing{}
 	s.dirIDs = map[string]dirFact{}
 	s.cacheMu.Unlock()
+	s.content.disable()
+}
+
+// watchInvalidated applies a watcher notification for the named paths: their
+// content cache entries and C-19 retained metadata are dropped together, so
+// the next stat and named read both reach the remote and agree on one version.
+func (s *mountState) watchInvalidated(names []string) {
+	if s.content != nil {
+		for _, name := range names {
+			s.content.invalidateTree(name)
+		}
+	}
+	s.cacheMu.Lock()
+	for _, p := range names {
+		p = path.Clean(p)
+		delete(s.resolved, p)
+		delete(s.dirIDs, p)
+		s.forgetListingLocked(p)
+		s.forgetListingLocked(path.Dir(p))
+		for held := range s.resolved {
+			if strings.HasPrefix(held, p+"/") {
+				delete(s.resolved, held)
+			}
+		}
+		for id, held := range s.listings {
+			if strings.HasPrefix(held.at, p+"/") {
+				delete(s.listings, id)
+			}
+		}
+	}
+	s.cacheMu.Unlock()
+}
+
+// watchBroken is the watcher failure fallback: stop serving cached content and
+// drop every retained metadata answer, leaving direct remote reads (C-19).
+func (s *mountState) watchBroken() {
+	if s.content != nil {
+		s.content.disable()
+	}
+	s.invalidate()
 }
 
 // confirmDirLocked records that this path names id, unless a later request has
@@ -1299,6 +1368,11 @@ func (s *mountState) confirmDirLocked(p string, id dirID, seq uint64) {
 // changed. Only those names leave the cache: the command reported them, so no
 // other name is affected.
 func (s *mountState) forgetNames(names []string) {
+	if s.content != nil {
+		for _, p := range names {
+			s.content.invalidateTree(p)
+		}
+	}
 	s.cacheMu.Lock()
 	for _, p := range names {
 		delete(s.resolved, p)
@@ -1342,6 +1416,10 @@ func (s *mountState) track(host *hostObject) bool {
 }
 
 func (s *mountState) close() error {
+	if s.observe != nil {
+		s.observe.write()
+	}
+	s.content.clear()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()

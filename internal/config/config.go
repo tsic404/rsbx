@@ -7,9 +7,11 @@ package config
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -19,6 +21,59 @@ type Config struct {
 	Local Local `json:"local"`
 	// Sandbox controls the local view.
 	Sandbox Sandbox `json:"sandbox"`
+	// RemoteCache configures the optional per-session remote content cache.
+	// An empty Targets list keeps it off.
+	RemoteCache RemoteCache `json:"remote_cache"`
+}
+
+// RemoteCache is the explicit remote content cache configuration (C-30).
+// Targets are absolute remote paths or segment-matched glob patterns.
+// MaxAge is required when targets are set and has no default.
+type RemoteCache struct {
+	Targets  []string      `json:"targets"`
+	MaxBytes int64         `json:"max_bytes"`
+	MaxAge   time.Duration `json:"max_age"`
+}
+
+// Validate rejects malformed cache settings before a session can start.
+func (c RemoteCache) Validate() error {
+	if c.MaxBytes < 0 {
+		return fmt.Errorf("remote_cache.max_bytes must not be negative: %d", c.MaxBytes)
+	}
+	if c.MaxAge < 0 || (c.MaxAge > 0 && c.MaxAge <= time.Second) {
+		return fmt.Errorf("remote_cache.max_age must be a finite duration greater than 1s: %s", c.MaxAge)
+	}
+	targets := 0
+	for i, raw := range c.Targets {
+		target := strings.TrimSpace(raw)
+		if target == "" {
+			continue
+		}
+		targets++
+		if !strings.HasPrefix(target, "/") {
+			return fmt.Errorf("remote_cache.targets[%d] %q is not absolute", i, raw)
+		}
+		for _, seg := range strings.Split(target, "/") {
+			if seg == ".." {
+				return fmt.Errorf("remote_cache.targets[%d] %q must not contain ..", i, raw)
+			}
+		}
+		if strings.ContainsAny(target, "*?[") {
+			if _, err := path.Match(target, ""); err != nil {
+				return fmt.Errorf("remote_cache.targets[%d] %q is not a valid pattern: %w", i, raw, err)
+			}
+		}
+	}
+	if targets == 0 {
+		return nil
+	}
+	if c.MaxBytes <= 0 {
+		return fmt.Errorf("remote_cache.max_bytes must be positive when targets are configured")
+	}
+	if c.MaxAge <= time.Second {
+		return fmt.Errorf("remote_cache.max_age is required and must be greater than 1s when targets are configured")
+	}
+	return nil
 }
 
 type Daemon struct {
@@ -158,6 +213,9 @@ func Parse(src string) (*Config, error) {
 		}
 	}
 	expandHome(cfg)
+	if err := cfg.RemoteCache.Validate(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -274,6 +332,35 @@ func assign(cfg *Config, table, key, raw string) error {
 
 		case "remote", "root":
 			return fmt.Errorf("the daemon's filesystem is not a client setting: rsbxd serves its own filesystem, so paths are native paths on that machine")
+		}
+	case "remote_cache":
+		switch key {
+		case "targets":
+			return list(&cfg.RemoteCache.Targets)
+		case "max_bytes":
+			v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+			if err != nil {
+				return fmt.Errorf("remote_cache.max_bytes: expected an integer number of bytes")
+			}
+			if v < 0 {
+				return fmt.Errorf("remote_cache.max_bytes must not be negative: %d", v)
+			}
+			cfg.RemoteCache.MaxBytes = v
+			return nil
+		case "max_age":
+			s, err := parseString(raw)
+			if err != nil {
+				return err
+			}
+			d, err := time.ParseDuration(s)
+			if err != nil {
+				return fmt.Errorf("remote_cache.max_age: %w", err)
+			}
+			if d <= time.Second {
+				return fmt.Errorf("remote_cache.max_age must be a finite duration greater than 1s: %q", s)
+			}
+			cfg.RemoteCache.MaxAge = d
+			return nil
 		}
 	case "":
 		return fmt.Errorf("key %q outside a table", key)

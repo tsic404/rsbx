@@ -185,6 +185,12 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("local.exclude_paths: %w", err)
 	}
+	// Validate the cache configuration before allocating or starting anything:
+	// C-30 requires an invalid target, capacity or max_age to reject the
+	// session before the entry is launched.
+	if err := cfg.RemoteCache.Validate(); err != nil {
+		return nil, err
+	}
 	p := &Plan{
 		Cfg:          cfg,
 		Mount:        cfg.Sandbox.Mount,
@@ -436,6 +442,18 @@ func (p *Plan) Layout() *fusefs.Layout {
 		SyntheticFiles:  append([]string(nil), syntheticFiles...),
 		HostDirs:        hostDirs,
 		ExcludePatterns: excludeLayoutPatterns(p.Excludes),
+		RemoteCache:     remoteCachePolicy(p.Cfg.RemoteCache),
+	}
+}
+
+func remoteCachePolicy(rc config.RemoteCache) *fusefs.RemoteCachePolicy {
+	if len(rc.Targets) == 0 {
+		return nil
+	}
+	return &fusefs.RemoteCachePolicy{
+		Targets:  append([]string(nil), rc.Targets...),
+		MaxBytes: rc.MaxBytes,
+		MaxAge:   rc.MaxAge,
 	}
 }
 

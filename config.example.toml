@@ -117,3 +117,15 @@ cache = "~/.rsbx/cache"
 # Inside a container that cannot create a nested user namespace, use false.
 # Mount/PID/IPC/UTS isolation and execution restrictions remain mandatory.
 # unshare_user = false
+
+# Optional per-session remote content cache (ADR-010 option D, C-30). Off by
+# default. Targets are absolute remote paths or patterns matched by whole path
+# segments; max_age is required with targets and must be greater than 1s.
+# [remote_cache]
+# targets = ["/root/skills", "/tasks/*/home/skills"]
+# max_bytes = 67108864
+# max_age = "30s"
+#
+# Startup round-trip evidence is collected separately: set
+# RSBX_FUSE_OBSERVATION=<output.json> on the rsbx process to write per-phase
+# FUSE operation counts, latency and results when the mount closes.

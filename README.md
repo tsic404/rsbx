@@ -390,6 +390,12 @@ setting and its constraints are documented there. `rsbx -no-mount -config
 <file>` prints the resolved plan without starting anything, as in the [quick
 start](#quick-start).
 
+Setting `RSBX_FUSE_OBSERVATION=<file>` on `rsbx` writes a JSON summary of FUSE
+operations per time-bucketed startup phase (category, count, latency, result,
+metadata vs content) when the mount closes. It changes no behavior and is
+evidence for comparing baseline and cache-enabled runs, not a performance
+target.
+
 ### Interactive terminals
 
 An interactive session is a real terminal session, not a pipe dressed up as
@@ -412,10 +418,15 @@ need a real terminal, so they have no in-repo harness.
   attributes for the same second, and everything served read-only — local
   read-only trees, structural directories, links and fixed synthetic paths —
   keeps its entries there too. No daemon answer can go stale in any of that.
-  File contents are never retained: every read is served by the daemon from
+  By default file contents are never retained: every read is served by the daemon from
   the descriptor that was opened, with no page cache in between, so a file
   replaced on the daemon is read new once the metadata window has passed, and
-  an already-open handle keeps the inode it opened. A name the daemon reports
+  an already-open handle keeps the inode it opened. The one explicit exception
+  is the default-off `[remote_cache]` setting: for its configured targets and
+  byte capacity it keeps remote file content in that session only, bounded by
+  a required `max_age`, invalidated by a daemon watcher (falling back to
+  direct remote reads on watcher failure or disconnect), and writes still go
+  through the daemon before returning success. A name the daemon reports
   as absent is not remembered. A name the sandbox established itself — a
   create, `mkdir`, `unlink`, `rmdir`, `rename`, `link` or `symlink` it carried
   out on the caller's behalf — is not retained, so those deletions and renames
