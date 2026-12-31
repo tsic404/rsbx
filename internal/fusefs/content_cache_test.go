@@ -762,27 +762,57 @@ func TestContentCacheDirect__NilDisabledAndCapacityEdges(t *testing.T) {
 }
 
 func TestRemoteContentCache__StaleSnapshotsReportEstale(t *testing.T) {
-	root, remote, state := newContentCacheRoot(t, policyForTest([]string{"/skills"}, 1<<20, 30*time.Second))
-	daemonFile(t, remote.mappedRemote, "/skills/a", []byte("alpha"), 0o644)
-	node, _ := lookupNode(t, root, "/skills/a")
-	// A retained attribute set that disagrees with the node's identity is stale.
-	state.cacheMu.Lock()
-	held := state.resolved["/skills/a"]
-	held.src.attr.Ino++
-	state.resolved["/skills/a"] = held
-	state.cacheMu.Unlock()
-	if _, _, errno := node.Open(context.Background(), uint32(os.O_RDONLY)); errno != syscall.ESTALE {
-		t.Fatalf("open with mismatched retained metadata = %v, want ESTALE", errno)
-	}
-	// A cached content snapshot that disagrees with the node identity is stale.
-	state.forgetResolve("/skills/a")
-	_ = readAllFromNode(t, node)
-	state.content.mu.Lock()
-	state.content.entries["/skills/a"].attr.Ino++
-	state.content.mu.Unlock()
-	if _, _, errno := node.Open(context.Background(), uint32(os.O_RDONLY)); errno != syscall.ESTALE {
-		t.Fatalf("open with mismatched cached snapshot = %v, want ESTALE", errno)
-	}
+	t.Run("retained metadata", func(t *testing.T) {
+		root, remote, state := newContentCacheRoot(t, policyForTest([]string{"/skills"}, 1<<20, 30*time.Second))
+		daemonFile(t, remote.mappedRemote, "/skills/a", []byte("alpha"), 0o644)
+		node, _ := lookupNode(t, root, "/skills/a")
+		_ = readAllFromNode(t, node)
+		state.cacheMu.Lock()
+		held := state.resolved["/skills/a"]
+		held.src.attr.Ino++
+		state.resolved["/skills/a"] = held
+		state.cacheMu.Unlock()
+		if _, _, errno := node.Open(context.Background(), uint32(os.O_RDONLY)); errno != syscall.ESTALE {
+			t.Fatalf("open with mismatched retained metadata = %v, want ESTALE", errno)
+		}
+		if cacheEntry(t, state, "/skills/a") {
+			t.Fatal("stale retained metadata left the content cache entry in place")
+		}
+	})
+
+	t.Run("fresh stat", func(t *testing.T) {
+		root, remote, state := newContentCacheRoot(t, policyForTest([]string{"/skills"}, 1<<20, 30*time.Second))
+		daemonFile(t, remote.mappedRemote, "/skills/a", []byte("alpha"), 0o644)
+		node, _ := lookupNode(t, root, "/skills/a")
+		_ = readAllFromNode(t, node)
+		state.forgetResolve("/skills/a")
+		node.src.attr.Ino++
+		if _, _, errno := node.Open(context.Background(), uint32(os.O_RDONLY)); errno != syscall.ESTALE {
+			t.Fatalf("open with mismatched fresh stat = %v, want ESTALE", errno)
+		}
+		if cacheEntry(t, state, "/skills/a") {
+			t.Fatal("stale fresh stat left the content cache entry in place")
+		}
+	})
+
+	t.Run("cached snapshot", func(t *testing.T) {
+		root, remote, state := newContentCacheRoot(t, policyForTest([]string{"/skills"}, 1<<20, 30*time.Second))
+		daemonFile(t, remote.mappedRemote, "/skills/a", []byte("alpha"), 0o644)
+		node, _ := lookupNode(t, root, "/skills/a")
+		_ = readAllFromNode(t, node)
+		state.content.mu.Lock()
+		state.content.entries["/skills/a"].attr.Ino++
+		state.content.mu.Unlock()
+		if _, _, errno := node.Open(context.Background(), uint32(os.O_RDONLY)); errno != syscall.ESTALE {
+			t.Fatalf("open with mismatched cached snapshot = %v, want ESTALE", errno)
+		}
+		if cacheEntry(t, state, "/skills/a") {
+			t.Fatal("stale cached snapshot left the content cache entry in place")
+		}
+		if got := string(readAllFromNode(t, node)); got != "alpha" {
+			t.Fatalf("read after stale snapshot invalidation = %q, want alpha", got)
+		}
+	})
 }
 
 func TestRemoteContentCache__ReadFileFailureWithRetainedMetadata(t *testing.T) {

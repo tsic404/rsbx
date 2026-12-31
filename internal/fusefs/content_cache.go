@@ -334,16 +334,19 @@ func (n *Node) openCachedRemote(p string, flags uint32) (*handle, uint32, syscal
 			return nil, 0, errno, true
 		}
 		if !sameIdentity(n.src.attr, fresh) {
+			n.state.content.invalidate(p)
 			return nil, 0, syscall.ESTALE, true
 		}
 		n.state.retainResolve(p, backing{kind: sourceRemote, attr: fresh, readOnly: n.src.readOnly}, c, v, sent)
 		attr, created, volatile = fresh, c, v
 	}
 	if !sameIdentity(n.src.attr, attr) {
+		n.state.content.invalidate(p)
 		return nil, 0, syscall.ESTALE, true
 	}
 	if data, cachedAttr, ok := n.state.cacheLookup(p); ok {
 		if !sameIdentity(n.src.attr, cachedAttr) {
+			n.state.content.invalidate(p)
 			return nil, 0, syscall.ESTALE, true
 		}
 		if sameContentSnapshot(attr, cachedAttr) {
