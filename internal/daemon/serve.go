@@ -3,6 +3,7 @@ package daemon
 import (
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"rsbx/internal/fsremote"
@@ -107,12 +108,51 @@ func (s *Server) serveFS(c net.Conn, first proto.Frame) {
 	}
 	for {
 		switch f.Type {
+		case proto.TCap:
+			if _, err := proto.DecodeCap(f.Payload); err == nil {
+				if !writeFrame(proto.TCapAck, proto.CapPayload(proto.CapWriteBatch)) {
+					goto done
+				}
+			}
 		case proto.TFxReq:
 			req, err := proto.DecodeFxReq(f.Payload)
 			if err != nil {
 				goto done
 			}
 			dispatch(req)
+		case proto.TBatchReq:
+			batch, err := proto.DecodeBatchReq(f.Payload)
+			if err != nil {
+				goto done
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				resp := &proto.BatchResp{ID: batch.ID}
+				for i, item := range batch.Items {
+					if s.batchBeforeItemHook != nil {
+						s.batchBeforeItemHook(i, item)
+					}
+					var itemResp *proto.FxResp
+					if item.Op != proto.FxPwrite {
+						itemResp = &proto.FxResp{ID: item.ID, Kind: proto.KErr, Err: "batch item is not a write", Errno: uint32(syscall.EINVAL)}
+					} else {
+						actual, found, readable := fs.ActualHandlePath(item.Handle)
+						if found && (item.Path == "" || !readable || actual != item.Path) {
+							itemResp = &proto.FxResp{ID: item.ID, Kind: proto.KErr, Err: "batch write target is not confirmed", Errno: uint32(syscall.EACCES)}
+						} else {
+							itemResp = fs.Handle(item)
+						}
+					}
+					if itemResp.Release != nil {
+						itemResp.Release()
+					}
+					resp.Items = append(resp.Items, itemResp)
+				}
+				if !writeFrame(proto.TBatchResp, resp.Encode()) {
+					c.Close()
+				}
+			}()
 		case proto.TWatch:
 			targets, err := proto.DecodeWatch(f.Payload)
 			if err == nil {

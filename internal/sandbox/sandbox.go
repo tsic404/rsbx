@@ -191,6 +191,11 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 	if err := cfg.RemoteCache.Validate(); err != nil {
 		return nil, err
 	}
+	// C-31 write batching targets are validated before anything is allocated or
+	// started: an invalid entry must reject the session before the entry runs.
+	if err := cfg.RemoteWriteBatch.Validate(); err != nil {
+		return nil, err
+	}
 	localPolicy := mergePaths(local, machine)
 	if cfg.Local.LocalizeResolver {
 		localPolicy = localPolicy.WithResolvers(paths.DefaultResolverPaths())
@@ -214,6 +219,7 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 	p.sessionToken = token
 	p.Remote = rpc.NewFS(p.Target)
 	p.Remote.SetSession(token)
+	p.Remote.SetWriteBatch(cfg.RemoteWriteBatch.Targets)
 	if logPath := os.Getenv("ACC_FS_DBG"); logPath != "" {
 		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
 			var mu sync.Mutex

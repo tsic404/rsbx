@@ -174,6 +174,17 @@ func handleDirPath(f *os.File) (string, bool) {
 	return target, true
 }
 
+// handlePath names the file or directory a descriptor currently refers to.
+// A deleted descriptor has no in-tree path any more, so callers must not use
+// the kernel's " (deleted)" suffix as an admission proof.
+func handlePath(f *os.File) (string, bool) {
+	target, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(int(f.Fd())))
+	if err != nil || !strings.HasPrefix(target, "/") || strings.HasSuffix(target, " (deleted)") {
+		return "", false
+	}
+	return target, true
+}
+
 // statTimes returns the native atime, mtime and ctime of a stat, nanoseconds
 // included.
 func statTimes(st *syscall.Stat_t) (a, m, c syscall.Timespec) {

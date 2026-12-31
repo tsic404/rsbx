@@ -24,6 +24,47 @@ type Config struct {
 	// RemoteCache configures the optional per-session remote content cache.
 	// An empty Targets list keeps it off.
 	RemoteCache RemoteCache `json:"remote_cache"`
+	// RemoteWriteBatch configures opt-in same-session write batching (C-31).
+	// An empty Targets list keeps it off.
+	RemoteWriteBatch RemoteWriteBatch `json:"remote_write_batch"`
+}
+
+// RemoteWriteBatch is the C-31 opt-in write batching configuration. Targets
+// are absolute directory prefixes; a write is admitted only when the path it
+// was opened through and the file's actual location are both below one.
+type RemoteWriteBatch struct {
+	Targets []string `json:"targets"`
+}
+
+// Validate rejects malformed write batching targets before a session starts.
+func (c RemoteWriteBatch) Validate() error {
+	for i, raw := range c.Targets {
+		target := strings.TrimSpace(raw)
+		if target == "" {
+			return fmt.Errorf("remote_write_batch.targets[%d] must not be empty", i)
+		}
+		if !strings.HasPrefix(target, "/") {
+			return fmt.Errorf("remote_write_batch.targets[%d] %q is not absolute", i, raw)
+		}
+		if target == "/" {
+			return fmt.Errorf("remote_write_batch.targets[%d] %q must not be the root directory", i, raw)
+		}
+		if strings.HasSuffix(target, "/") {
+			return fmt.Errorf("remote_write_batch.targets[%d] %q must not have an empty segment", i, raw)
+		}
+		if strings.ContainsAny(target, "*?[") {
+			return fmt.Errorf("remote_write_batch.targets[%d] %q must not be a glob pattern", i, raw)
+		}
+		for j, seg := range strings.Split(target, "/") {
+			if j == 0 && seg == "" {
+				continue // the leading separator of an absolute path
+			}
+			if seg == "" || seg == "." || seg == ".." {
+				return fmt.Errorf("remote_write_batch.targets[%d] %q has forbidden segment %q", i, raw, seg)
+			}
+		}
+	}
+	return nil
 }
 
 // RemoteCache is the explicit remote content cache configuration (C-30).
@@ -221,6 +262,9 @@ func Parse(src string) (*Config, error) {
 	if err := cfg.RemoteCache.Validate(); err != nil {
 		return nil, err
 	}
+	if err := cfg.RemoteWriteBatch.Validate(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -372,6 +416,14 @@ func assign(cfg *Config, table, key, raw string) error {
 				return fmt.Errorf("remote_cache.max_age must be a finite duration greater than 1s: %q", s)
 			}
 			cfg.RemoteCache.MaxAge = d
+			return nil
+		}
+	case "remote_write_batch":
+		switch key {
+		case "targets":
+			if err := list(&cfg.RemoteWriteBatch.Targets); err != nil {
+				return fmt.Errorf("remote_write_batch.targets: %w", err)
+			}
 			return nil
 		}
 	case "":

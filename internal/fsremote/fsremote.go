@@ -394,6 +394,8 @@ func (s *Server) handle(req *proto.FxReq) *proto.FxResp {
 		return s.fxStat(req)
 	case proto.FxStatfs:
 		return s.fxStatfs(req)
+	case proto.FxHpath:
+		return s.fxHpath(req)
 	case proto.FxList:
 		return s.fxList(req)
 	case proto.FxReadlink:
@@ -463,6 +465,32 @@ func (s *Server) fxStat(req *proto.FxReq) *proto.FxResp {
 		s.markDir(req.Path, &st, nil)
 	}
 	return &proto.FxResp{ID: req.ID, Kind: proto.KStat, Attr: attrOf(&st), Created: s.isCreated(req.Path)}
+}
+
+func (s *Server) fxHpath(req *proto.FxReq) *proto.FxResp {
+	f, ok := s.get(req.Handle)
+	if !ok {
+		return errResp(req.ID, syscall.EBADF)
+	}
+	p, ok := handlePath(f.f)
+	if !ok {
+		return errResp(req.ID, syscall.ENOENT)
+	}
+	return &proto.FxResp{ID: req.ID, Kind: proto.KLink, Data: []byte(p), Handle: req.Handle}
+}
+
+// ActualHandlePath reports where an open descriptor points right now. The
+// batch execution boundary uses it to confirm that the path the client proved
+// still names the file being written. found separates an unknown handle, which
+// the item still reports as EBADF, from a live handle whose path cannot be read
+// and therefore cannot run as a confirmed batch write.
+func (s *Server) ActualHandlePath(handle uint64) (path string, found, readable bool) {
+	f, found := s.get(handle)
+	if !found {
+		return "", false, false
+	}
+	path, readable = handlePath(f.f)
+	return path, true, readable
 }
 
 func (s *Server) fxStatfs(req *proto.FxReq) *proto.FxResp {

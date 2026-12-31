@@ -171,6 +171,10 @@ type mountState struct {
 	// order, so a fact learned by a later request is not overwritten by a reply
 	// to an earlier one.
 	seq uint64
+	// staleAfter is the highest request number invalidated by a write, watcher
+	// event or command. A refresh sent at or before it must not republish a
+	// snapshot after the invalidation (C-31).
+	staleAfter uint64
 	// content is the session-exclusive remote content cache; nil unless the
 	// layout configures at least one cache target.
 	content *contentCache
@@ -1522,6 +1526,10 @@ func (s *mountState) retainResolve(p string, src backing, created, volatile bool
 		s.cacheMu.Unlock()
 		return
 	}
+	if sent.seq <= s.staleAfter {
+		s.cacheMu.Unlock()
+		return
+	}
 	if created || volatile {
 		delete(s.resolved, p)
 		s.cacheMu.Unlock()
@@ -1554,8 +1562,104 @@ func (s *mountState) forgetPath(p string) {
 	s.cacheMu.Lock()
 	delete(s.resolved, p)
 	s.forgetListingLocked(path.Dir(p))
+	s.markStaleLocked()
 	s.cacheMu.Unlock()
 	s.content.invalidate(p)
+}
+
+// forgetIdentity drops every retained name and listing that belongs to the
+// file inode a write changed, across hardlink aliases. The caller also passes
+// the opened path so an identity-less entry is still handled conservatively.
+func (s *mountState) forgetIdentity(dev, ino uint64, knownPath string) {
+	if dev == 0 && ino == 0 {
+		if knownPath != "" {
+			s.forgetPath(knownPath)
+		}
+		return
+	}
+	s.content.invalidateIdentity(dev, ino)
+	s.cacheMu.Lock()
+	names := map[string]bool{}
+	for name, held := range s.resolved {
+		if held.src.attr.Dev == dev && held.src.attr.Ino == ino {
+			names[name] = true
+		}
+	}
+	if knownPath != "" {
+		names[knownPath] = true
+	}
+	for name := range names {
+		delete(s.resolved, name)
+		s.forgetListingLocked(path.Dir(name))
+	}
+	for id, held := range s.listings {
+		for _, entry := range held.ents {
+			if entry.Attr.Dev == dev && entry.Attr.Ino == ino {
+				delete(s.listings, id)
+				s.forgetListingLocked(held.at)
+				break
+			}
+		}
+	}
+	s.markStaleLocked()
+	s.cacheMu.Unlock()
+}
+
+// forgetWriteIdentity applies C-30 to a write while preserving C-19 for paths
+// outside the read-cache targets. When the opened name is not a cache target,
+// only an existing cached alias of the same inode makes the broader identity
+// invalidation necessary; otherwise the original path rule stands alone.
+func (s *mountState) forgetWriteIdentity(dev, ino uint64, knownPath string) {
+	if knownPath != "" && s.cacheTarget(knownPath) {
+		s.forgetIdentity(dev, ino, knownPath)
+		return
+	}
+	if dev == 0 && ino == 0 {
+		return
+	}
+	affected := map[string]bool{}
+	if s.content != nil {
+		for _, name := range s.content.namesByIdentity(dev, ino) {
+			if s.cacheTarget(name) {
+				affected[name] = true
+			}
+		}
+	}
+	s.cacheMu.Lock()
+	var resolvedNames []string
+	for name, held := range s.resolved {
+		if held.src.attr.Dev == dev && held.src.attr.Ino == ino {
+			resolvedNames = append(resolvedNames, name)
+		}
+	}
+	s.cacheMu.Unlock()
+	for _, name := range resolvedNames {
+		if s.cacheTarget(name) {
+			affected[name] = true
+		}
+	}
+	if len(affected) == 0 {
+		return
+	}
+	s.content.invalidateIdentity(dev, ino)
+	s.cacheMu.Lock()
+	for name := range affected {
+		delete(s.resolved, name)
+		s.forgetListingLocked(path.Dir(name))
+	}
+	for id, held := range s.listings {
+		if !s.cacheTarget(held.at) {
+			continue
+		}
+		for _, entry := range held.ents {
+			if entry.Attr.Dev == dev && entry.Attr.Ino == ino {
+				delete(s.listings, id)
+				break
+			}
+		}
+	}
+	s.markStaleLocked()
+	s.cacheMu.Unlock()
 }
 
 // forgetTree drops retained results at or below p, for a renamed or removed
@@ -1572,8 +1676,19 @@ func (s *mountState) forgetTree(p string) {
 			delete(s.listings, id)
 		}
 	}
+	s.markStaleLocked()
 	s.cacheMu.Unlock()
 	s.content.invalidateTree(p)
+}
+
+// markStaleLocked advances the invalidation watermark under cacheMu. Requests
+// begun before it carry a sequence at or below the watermark and are dropped
+// when they try to retain their reply or listing.
+func (s *mountState) markStaleLocked() {
+	s.seq++
+	if s.seq > s.staleAfter {
+		s.staleAfter = s.seq
+	}
 }
 
 // retainedListing answers a directory enumeration for the inode the handle
@@ -1662,6 +1777,10 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 		s.cacheMu.Unlock()
 		return
 	}
+	if sent.seq <= s.staleAfter {
+		s.cacheMu.Unlock()
+		return
+	}
 	if volatile {
 		delete(s.listings, id)
 		if at != "" {
@@ -1744,6 +1863,7 @@ func (s *mountState) forgetListingLocked(dir string) {
 func (s *mountState) invalidate() {
 	s.cacheMu.Lock()
 	s.epoch++
+	s.markStaleLocked()
 	s.resolved = map[string]retainedResult{}
 	s.listings = map[dirID]retainedListing{}
 	s.dirIDs = map[string]dirFact{}
@@ -1778,6 +1898,7 @@ func (s *mountState) watchInvalidated(names []string) {
 			}
 		}
 	}
+	s.markStaleLocked()
 	s.cacheMu.Unlock()
 }
 
@@ -1822,6 +1943,7 @@ func (s *mountState) forgetNames(names []string) {
 			}
 		}
 	}
+	s.markStaleLocked()
 	s.cacheMu.Unlock()
 }
 

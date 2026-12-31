@@ -1031,7 +1031,7 @@ func (h *handle) Flush(ctx context.Context) syscall.Errno {
 	if h.readOnlyOpen {
 		return 0
 	}
-	return h.Fsync(ctx, 0)
+	return h.syncRemote(ctx, 0, "flush")
 }
 
 // Fsync is the node-level form, which go-fuse dispatches when a handler
@@ -1049,6 +1049,12 @@ func (n *Node) Fsync(ctx context.Context, f fs.FileHandle, flags uint32) syscall
 // implementation the kernel answers ENOTSUP, which agents report as
 // "EIO: i/o error, write" and retry forever.
 func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
+	return h.syncRemote(ctx, flags, "")
+}
+
+// syncRemote distinguishes a close-time flush from an explicit fsync only for
+// write-path observation; the daemon performs the same sync either way.
+func (h *handle) syncRemote(ctx context.Context, flags uint32, arg string) syscall.Errno {
 	if h.phantom {
 		return 0
 	}
@@ -1066,7 +1072,7 @@ func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 		return 0
 	}
 	if h.rhandle != 0 {
-		resp, err := h.lay.Remote.Do(&proto.FxReq{Op: proto.FxFsync, Handle: h.rhandle, Flags: flags})
+		resp, err := h.lay.Remote.Do(&proto.FxReq{Op: proto.FxFsync, Handle: h.rhandle, Flags: flags, Arg: arg})
 		if err != nil {
 			return errnoFromErr(err)
 		}
@@ -1170,9 +1176,7 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fh fs.FileHandle, openFl
 	if flags&uint32(os.O_TRUNC) != 0 {
 		// The length travels in Offset, the field the daemon truncates to.
 		truncateErrno := n.metaErr(&proto.FxReq{Op: proto.FxFtruncate, Handle: h.rhandle, Offset: 0})
-		if n.state.cacheTarget(p) {
-			n.state.forgetPath(p)
-		}
+		n.state.forgetWriteIdentity(h.base.Dev, h.base.Ino, p)
 		if truncateErrno != 0 {
 			h.Release(ctx)
 			return nil, 0, truncateErrno
@@ -1266,13 +1270,14 @@ func (n *Node) Write(ctx context.Context, f fs.FileHandle, data []byte, off int6
 	if h.rhandle == 0 {
 		return 0, syscall.EIO
 	}
-	if n.state != nil && n.state.cacheTarget(h.path) {
-		defer n.state.forgetPath(h.path)
+	if n.state != nil {
+		defer n.state.forgetWriteIdentity(h.base.Dev, h.base.Ino, h.path)
 	}
 	// The daemon-side fd enforces O_APPEND itself; a positioned write is a
 	// pwrite on the same live descriptor. Chunks stay under the frame limit.
 	sent := uint32(0)
 	for sent < uint32(len(data)) {
+		startSent := sent
 		end := sent + proto.MaxIO
 		if end > uint32(len(data)) {
 			end = uint32(len(data))
@@ -1298,6 +1303,11 @@ func (n *Node) Write(ctx context.Context, f fs.FileHandle, data []byte, off int6
 			return sent, syscall.EIO
 		}
 		sent += resp.Count
+		if resp.Count < end-startSent {
+			if resp.Batched {
+				return sent, 0
+			}
+		}
 	}
 	return sent, 0
 }
@@ -1560,8 +1570,8 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 			return syscall.ESTALE
 		}
 	}
-	if n.state != nil && h.path != "" && n.state.cacheTarget(h.path) {
-		defer n.state.forgetPath(h.path)
+	if n.state != nil && h.path != "" {
+		defer n.state.forgetWriteIdentity(h.base.Dev, h.base.Ino, h.path)
 	}
 	truncOp, chmodOp, utimesOp := byte(proto.FxFtruncate), byte(proto.FxFchmod), byte(proto.FxFutimes)
 	req := &proto.FxReq{Handle: h.rhandle}
