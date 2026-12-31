@@ -156,6 +156,9 @@ type mountState struct {
 	cacheMu  sync.Mutex
 	resolved map[string]retainedResult
 	listings map[dirID]retainedListing
+	// statfs holds remote capacity results by literal source-side path. Local
+	// sources are never stored here, so the daemon side is implicit in the key.
+	statfs map[string]statfsRetention
 	// dirIDs is the inode each directory path was last confirmed to name, and
 	// the request that confirmed it. A child that travelled with a listing is
 	// answerable only while its parent path still names the directory the
@@ -175,6 +178,9 @@ type mountState struct {
 	// event or command. A refresh sent at or before it must not republish a
 	// snapshot after the invalidation (C-31).
 	staleAfter uint64
+	// now is the monotonic clock used for the C-29 capacity window. Tests may
+	// replace it to exercise the exact expiry boundary.
+	now func() time.Time
 	// content is the session-exclusive remote content cache; nil unless the
 	// layout configures at least one cache target.
 	content *contentCache
@@ -227,6 +233,12 @@ type retainedListing struct {
 	at string
 }
 
+type statfsRetention struct {
+	value proto.Statfs
+	until time.Time
+	seq   uint64
+}
+
 // sessionWatch is implemented by a Remote that can report remote changes for
 // this session's configured cache targets.
 type sessionWatch interface {
@@ -244,7 +256,9 @@ func newMountState(l *Layout) *mountState {
 		resolvers: map[string]bool{}, activeResolvers: map[string]bool{},
 		resolved: map[string]retainedResult{},
 		listings: map[dirID]retainedListing{},
+		statfs:   map[string]statfsRetention{},
 		dirIDs:   map[string]dirFact{},
+		now:      time.Now,
 		warn:     l.Warn,
 		warned:   map[string]bool{},
 		ignored:  map[string]bool{},
@@ -1549,6 +1563,63 @@ func (s *mountState) retainResolve(p string, src backing, created, volatile bool
 	s.cacheMu.Unlock()
 }
 
+func (s *mountState) statfsNow() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// retainedStatfs answers a remote capacity query from a result that arrived
+// within the C-29 window. The window starts at arrival and a hit never extends
+// it; the exact expiry instant is a miss.
+func (s *mountState) retainedStatfs(p string) (proto.Statfs, bool) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	held, ok := s.statfs[p]
+	if !ok {
+		return proto.Statfs{}, false
+	}
+	if !s.statfsNow().Before(held.until) {
+		delete(s.statfs, p)
+		return proto.Statfs{}, false
+	}
+	return held.value, true
+}
+
+// retainStatfs stores one successful remote capacity result. A reply from a
+// connection that is already gone is dropped so a late answer cannot refill
+// what the disconnect cleared.
+func (s *mountState) retainStatfs(p string, st proto.Statfs, sent freshness) {
+	now := s.statfsNow()
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if sent.epoch != s.epoch {
+		return
+	}
+	if cur, ok := s.statfs[p]; ok && cur.seq > sent.seq {
+		return
+	}
+	s.statfs[p] = statfsRetention{value: st, until: now.Add(StatfsRetention), seq: sent.seq}
+	if len(s.statfs) > 4096 {
+		for name, held := range s.statfs {
+			if !now.Before(held.until) {
+				delete(s.statfs, name)
+			}
+		}
+	}
+}
+
+// forgetStatfs drops the old capacity result when a source query fails, so an
+// error is never answered from the previous value and is never retained.
+func (s *mountState) forgetStatfs(p string, sent freshness) {
+	s.cacheMu.Lock()
+	if cur, ok := s.statfs[p]; !ok || cur.seq <= sent.seq {
+		delete(s.statfs, p)
+	}
+	s.cacheMu.Unlock()
+}
+
 func (s *mountState) forgetResolve(p string) {
 	s.cacheMu.Lock()
 	delete(s.resolved, p)
@@ -1855,18 +1926,30 @@ func (s *mountState) forgetListingLocked(dir string) {
 	}
 }
 
-// invalidate drops every retained result and moves the generation forward. It
-// runs when the daemon connection is lost: a retained answer must not outlive
-// the connection it came from, or a disconnected session would keep reporting
-// that remote paths still exist. Moving the generation under the same lock is
-// what keeps a reply delivered just before the loss from being stored after it.
+// invalidate drops every retained C-19 result and moves the generation forward.
+// Moving the generation under the same lock keeps a reply delivered just before
+// the loss from being stored after it.
 func (s *mountState) invalidate() {
+	s.invalidateRetained(false)
+}
+
+// connectionLost drops all retained results, including remote capacity results
+// that C-29 says a lost connection must win over. A new session starts from an
+// empty generation, so its first capacity query goes back to the source.
+func (s *mountState) connectionLost() {
+	s.invalidateRetained(true)
+}
+
+func (s *mountState) invalidateRetained(clearStatfs bool) {
 	s.cacheMu.Lock()
 	s.epoch++
 	s.markStaleLocked()
 	s.resolved = map[string]retainedResult{}
 	s.listings = map[dirID]retainedListing{}
 	s.dirIDs = map[string]dirFact{}
+	if clearStatfs {
+		s.statfs = map[string]statfsRetention{}
+	}
 	s.cacheMu.Unlock()
 	s.content.disable()
 }

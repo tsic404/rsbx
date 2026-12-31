@@ -149,6 +149,7 @@ type FS struct {
 	mu        sync.Mutex
 	conn      net.Conn
 	gen       uint64 // connection generation; bumped whenever conn changes
+	connected bool   // a connection has been established at least once
 	closed    bool
 	wmu       sync.Mutex
 	next      uint32
@@ -277,6 +278,15 @@ func (c *FS) OnLost(fn func()) {
 	c.mu.Lock()
 	c.onLost = append(c.onLost, fn)
 	c.mu.Unlock()
+}
+
+// Connected reports whether the session connection is live. Before the first
+// lazy dial it reports true so a query can establish the connection; after the
+// first connection is lost and until a new one is established it reports false.
+func (c *FS) Connected() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed && (!c.connected || c.conn != nil)
 }
 
 // SetDebug records every outbound filesystem request before it is written.
@@ -556,6 +566,7 @@ func (c *FS) register() (chan fxResult, uint32, net.Conn, uint64, error) {
 			return nil, 0, nil, 0, net.ErrClosed
 		}
 		c.conn = conn
+		c.connected = true
 		c.gen++
 		go c.readLoop(conn, c.gen)
 	}

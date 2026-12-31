@@ -10,10 +10,13 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 
+	"rsbx/internal/fsremote"
 	"rsbx/internal/proto"
 )
 
@@ -28,6 +31,8 @@ type statfsRemote struct {
 	raw     *proto.FxResp
 	nilResp bool
 	queries int
+	down    bool
+	lost    []func()
 }
 
 func (r *statfsRemote) Do(req *proto.FxReq) (*proto.FxResp, error) {
@@ -35,6 +40,10 @@ func (r *statfsRemote) Do(req *proto.FxReq) (*proto.FxResp, error) {
 		return r.mappedRemote.Do(req)
 	}
 	r.mu.Lock()
+	if r.down {
+		r.mu.Unlock()
+		return nil, errors.New("rsbx: filesystem connection lost")
+	}
 	r.queries++
 	stats, err, errno, raw, nilResp := r.stats, r.err, r.errno, r.raw, r.nilResp
 	r.mu.Unlock()
@@ -89,6 +98,58 @@ func (r *statfsRemote) queryCount() int {
 	return r.queries
 }
 
+func (r *statfsRemote) OnLost(fn func()) {
+	r.mu.Lock()
+	r.lost = append(r.lost, fn)
+	r.mu.Unlock()
+}
+
+func (r *statfsRemote) Connected() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.down
+}
+
+func (r *statfsRemote) lose() {
+	r.mu.Lock()
+	r.down = true
+	lost := append([]func(){}, r.lost...)
+	r.mu.Unlock()
+	for _, fn := range lost {
+		fn()
+	}
+}
+
+func (r *statfsRemote) recover() {
+	r.mu.Lock()
+	r.down = false
+	r.mu.Unlock()
+}
+
+// markDown reports a lost connection without running the loss hook, so a test
+// can observe the connection check that must happen before a retained hit.
+func (r *statfsRemote) markDown() {
+	r.mu.Lock()
+	r.down = true
+	r.mu.Unlock()
+}
+
+func statfsRoot(t *testing.T, lay *Layout, stats proto.Statfs) (*Node, *statfsRemote) {
+	t.Helper()
+	mapped := &mappedRemote{server: fsremote.NewServer(), root: t.TempDir()}
+	fake := &statfsRemote{mappedRemote: mapped, stats: stats}
+	lay.Remote = fake
+	root := NewRoot(lay)
+	if err := root.Err(); err != nil {
+		root.Close()
+		mapped.server.Close()
+		t.Fatal(err)
+	}
+	fs.NewNodeFS(root, &fs.Options{})
+	t.Cleanup(func() { root.Close(); mapped.server.Close() })
+	return root, fake
+}
+
 func hostStatfs(t *testing.T, p string) proto.Statfs {
 	t.Helper()
 	var st unix.Statfs_t
@@ -136,6 +197,10 @@ func TestStatfs__LocalPathReportsLocalFilesystem(t *testing.T) {
 		Bsize: 111, Frsize: 222, Blocks: 1 << 60, Bfree: 1, Bavail: 1, Files: 1, Ffree: 1, Namelen: 7,
 	}}
 	root.lay.Remote = fake
+	root.state.statfs[localDir] = statfsRetention{
+		value: proto.Statfs{Bsize: 1, Blocks: 999},
+		until: time.Now().Add(time.Minute),
+	}
 
 	for _, p := range []string{localDir, localFile} {
 		node, _ := lookupNode(t, root, p)
@@ -266,40 +331,320 @@ func TestStatfs__MixedAndRemoteExceptionDirectoriesUseDaemonCapacity(t *testing.
 	}
 }
 
-func TestStatfs__ConsecutiveQueriesReflectDaemonCapacityWithoutCaching(t *testing.T) {
+func TestStatfs__RemoteCapacityRetainedForOneSecondFromArrival(t *testing.T) {
 	root, mapped := sourceRoot(t, &Layout{})
 	remoteDir(t, mapped, "/data")
 	fake := &statfsRemote{mappedRemote: mapped}
 	root.lay.Remote = fake
 	node, _ := lookupNode(t, root, "/data")
+	base := time.Unix(1_700_000_000, 0)
+	now := base
+	root.state.now = func() time.Time { return now }
 
 	first := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 100, Bfree: 60, Bavail: 50, Files: 20, Ffree: 10, Namelen: 255}
 	second := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 200, Bfree: 150, Bavail: 140, Files: 40, Ffree: 30, Namelen: 128}
+	third := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 300, Bfree: 250, Bavail: 240, Files: 60, Ffree: 50, Namelen: 64}
 	fake.set(first)
 	var out fuse.StatfsOut
 	if errno := node.Statfs(context.Background(), &out); errno != 0 {
 		t.Fatalf("first statfs: %v", errno)
 	}
 	assertStatfsOut(t, &out, first, "first")
+	if got := fake.queryCount(); got != 1 {
+		t.Fatalf("first capacity query count = %d, want 1", got)
+	}
 
 	fake.set(second)
-	var next fuse.StatfsOut
-	if errno := node.Statfs(context.Background(), &next); errno != 0 {
-		t.Fatalf("second statfs: %v", errno)
+	now = base.Add(StatfsRetention - time.Nanosecond)
+	var hit fuse.StatfsOut
+	if errno := node.Statfs(context.Background(), &hit); errno != 0 {
+		t.Fatalf("statfs inside window: %v", errno)
 	}
-	assertStatfsOut(t, &next, second, "second")
+	assertStatfsOut(t, &hit, first, "inside-window hit")
+	if got := fake.queryCount(); got != 1 {
+		t.Fatalf("capacity query inside window = %d, want 1", got)
+	}
+
+	now = base.Add(StatfsRetention)
+	var expired fuse.StatfsOut
+	if errno := node.Statfs(context.Background(), &expired); errno != 0 {
+		t.Fatalf("statfs at expiry: %v", errno)
+	}
+	assertStatfsOut(t, &expired, second, "expired requery")
 	if got := fake.queryCount(); got != 2 {
-		t.Fatalf("consecutive capacity queries = %d, want 2 without caching", got)
+		t.Fatalf("capacity query at exact expiry = %d, want 2", got)
+	}
+
+	fake.set(third)
+	now = base.Add(StatfsRetention)
+	var hitSecond fuse.StatfsOut
+	if errno := node.Statfs(context.Background(), &hitSecond); errno != 0 {
+		t.Fatalf("statfs after second arrival: %v", errno)
+	}
+	assertStatfsOut(t, &hitSecond, second, "second-window hit")
+	if got := fake.queryCount(); got != 2 {
+		t.Fatalf("hit renewed or missed the new window: count=%d, want 2", got)
+	}
+
+	now = base.Add(2 * StatfsRetention)
+	var thirdOut fuse.StatfsOut
+	if errno := node.Statfs(context.Background(), &thirdOut); errno != 0 {
+		t.Fatalf("statfs at second expiry: %v", errno)
+	}
+	assertStatfsOut(t, &thirdOut, third, "second expiry requery")
+	if got := fake.queryCount(); got != 3 {
+		t.Fatalf("capacity query at second expiry = %d, want 3", got)
 	}
 
 	fake.set(proto.Statfs{})
+	now = base.Add(3 * StatfsRetention)
 	var zero fuse.StatfsOut
 	if errno := node.Statfs(context.Background(), &zero); errno != 0 {
 		t.Fatalf("genuine all-zero source capacity failed: %v", errno)
 	}
 	assertStatfsOut(t, &zero, proto.Statfs{}, "zero")
+	if got := fake.queryCount(); got != 4 {
+		t.Fatalf("zero-capacity query count = %d, want 4", got)
+	}
+	var zeroHit fuse.StatfsOut
+	if errno := node.Statfs(context.Background(), &zeroHit); errno != 0 {
+		t.Fatalf("zero-capacity inside window: %v", errno)
+	}
+	assertStatfsOut(t, &zeroHit, proto.Statfs{}, "zero hit")
+	if got := fake.queryCount(); got != 4 {
+		t.Fatalf("zero-capacity hit query count = %d, want 4", got)
+	}
+}
+
+func TestStatfs__RetentionSeparatesRemoteLiteralPaths(t *testing.T) {
+	root, mapped := sourceRoot(t, &Layout{})
+	remoteDir(t, mapped, "/data")
+	remoteDir(t, mapped, "/other")
+	fake := &statfsRemote{mappedRemote: mapped}
+	root.lay.Remote = fake
+	data, _ := lookupNode(t, root, "/data")
+	other, _ := lookupNode(t, root, "/other")
+	base := time.Unix(1_700_000_000, 0)
+	now := base
+	root.state.now = func() time.Time { return now }
+
+	first := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 100, Bfree: 60, Bavail: 50, Files: 20, Ffree: 10, Namelen: 255}
+	second := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 200, Bfree: 150, Bavail: 140, Files: 40, Ffree: 30, Namelen: 128}
+	fake.set(first)
+	var out fuse.StatfsOut
+	if errno := data.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs /data: %v", errno)
+	}
+	now = base.Add(StatfsRetention / 2)
+	if errno := other.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs /other: %v", errno)
+	}
+	if got := fake.queryCount(); got != 2 {
+		t.Fatalf("distinct literal paths queries = %d, want 2", got)
+	}
+
+	fake.set(second)
+	now = base.Add(StatfsRetention)
+	if errno := data.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs /data at expiry: %v", errno)
+	}
+	assertStatfsOut(t, &out, second, "/data at expiry")
 	if got := fake.queryCount(); got != 3 {
-		t.Fatalf("zero-capacity query count = %d, want 3", got)
+		t.Fatalf("expired /data queries = %d, want 3", got)
+	}
+	if errno := other.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs /other inside window: %v", errno)
+	}
+	assertStatfsOut(t, &out, first, "/other inside window")
+	if got := fake.queryCount(); got != 3 {
+		t.Fatalf("independent /other window was shared or expired: count=%d, want 3", got)
+	}
+}
+
+func TestStatfs__ExpiredErrorDropsOldCapacityWithoutRetainingError(t *testing.T) {
+	first := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 100, Bfree: 60, Bavail: 50, Files: 20, Ffree: 10, Namelen: 255}
+	second := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 200, Bfree: 150, Bavail: 140, Files: 40, Ffree: 30, Namelen: 128}
+	for _, tc := range []struct {
+		name string
+		err  syscall.Errno
+	}{
+		{name: "missing", err: syscall.ENOENT},
+		{name: "permission", err: syscall.EACCES},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, mapped := sourceRoot(t, &Layout{})
+			remoteDir(t, mapped, "/data")
+			fake := &statfsRemote{mappedRemote: mapped}
+			root.lay.Remote = fake
+			node, _ := lookupNode(t, root, "/data")
+			base := time.Unix(1_700_000_000, 0)
+			now := base
+			root.state.now = func() time.Time { return now }
+
+			fake.set(first)
+			var out fuse.StatfsOut
+			if errno := node.Statfs(context.Background(), &out); errno != 0 {
+				t.Fatalf("statfs: %v", errno)
+			}
+			assertStatfsOut(t, &out, first, "first")
+
+			fake.failErrno(tc.err)
+			now = base.Add(StatfsRetention - time.Nanosecond)
+			if errno := node.Statfs(context.Background(), &out); errno != 0 {
+				t.Fatalf("statfs inside %s window: %v", tc.name, errno)
+			}
+			assertStatfsOut(t, &out, first, "masked change")
+
+			now = base.Add(StatfsRetention)
+			if errno := node.Statfs(context.Background(), &out); errno != tc.err {
+				t.Fatalf("statfs at expiry error = %v, want %v", errno, tc.err)
+			}
+			if got := fake.queryCount(); got != 2 {
+				t.Fatalf("error requery count = %d, want 2", got)
+			}
+
+			fake.set(second)
+			if errno := node.Statfs(context.Background(), &out); errno != 0 {
+				t.Fatalf("statfs after error: %v", errno)
+			}
+			assertStatfsOut(t, &out, second, "after error")
+			if got := fake.queryCount(); got != 3 {
+				t.Fatalf("error was retained or old value reused: count=%d, want 3", got)
+			}
+		})
+	}
+}
+
+func TestStatfs__DisconnectDropsRetentionBeforeHitAndNewSessionRequeries(t *testing.T) {
+	root, fake := statfsRoot(t, &Layout{}, proto.Statfs{})
+	remoteDir(t, fake.mappedRemote, "/data")
+	node, _ := lookupNode(t, root, "/data")
+	first := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 100, Bfree: 60, Bavail: 50, Files: 20, Ffree: 10, Namelen: 255}
+	second := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 200, Bfree: 150, Bavail: 140, Files: 40, Ffree: 30, Namelen: 128}
+	fake.set(first)
+
+	var out fuse.StatfsOut
+	if errno := node.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs before disconnect: %v", errno)
+	}
+	assertStatfsOut(t, &out, first, "before disconnect")
+	fake.lose()
+	if errno := node.Statfs(context.Background(), &out); errno != syscall.EIO {
+		t.Fatalf("statfs after disconnect = %v, want EIO", errno)
+	}
+	if got := fake.queryCount(); got != 1 {
+		t.Fatalf("disconnect hit queried source or returned old value: count=%d, want 1", got)
+	}
+	if held := len(root.state.statfs); held != 0 {
+		t.Fatalf("disconnect retained %d capacity entries, want 0", held)
+	}
+
+	fake.recover()
+	fake.set(second)
+	if errno := node.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs after reconnect: %v", errno)
+	}
+	assertStatfsOut(t, &out, second, "after reconnect")
+	if got := fake.queryCount(); got != 2 {
+		t.Fatalf("reconnected session did not requery source: count=%d, want 2", got)
+	}
+
+	secondRoot := NewRoot(&Layout{Remote: fake})
+	if err := secondRoot.Err(); err != nil {
+		secondRoot.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = secondRoot.Close() })
+	fs.NewNodeFS(secondRoot, &fs.Options{})
+	fresh, _ := lookupNode(t, secondRoot, "/data")
+	if errno := fresh.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs in new session: %v", errno)
+	}
+	assertStatfsOut(t, &out, second, "new session")
+	if got := fake.queryCount(); got != 3 {
+		t.Fatalf("new session first capacity query did not reach source: count=%d, want 3", got)
+	}
+}
+
+func TestStatfs__ConnectionStateDropsRetentionBeforeLossHook(t *testing.T) {
+	root, fake := statfsRoot(t, &Layout{}, proto.Statfs{})
+	remoteDir(t, fake.mappedRemote, "/data")
+	remoteDir(t, fake.mappedRemote, "/other")
+	data, _ := lookupNode(t, root, "/data")
+	other, _ := lookupNode(t, root, "/other")
+	first := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 100, Bfree: 60, Bavail: 50, Files: 20, Ffree: 10, Namelen: 255}
+	second := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 200, Bfree: 150, Bavail: 140, Files: 40, Ffree: 30, Namelen: 128}
+	fake.set(first)
+
+	var out fuse.StatfsOut
+	for _, node := range []*Node{data, other} {
+		if errno := node.Statfs(context.Background(), &out); errno != 0 {
+			t.Fatalf("statfs before disconnect: %v", errno)
+		}
+		assertStatfsOut(t, &out, first, "before disconnect")
+	}
+	if got := fake.queryCount(); got != 2 {
+		t.Fatalf("initial capacity queries = %d, want 2", got)
+	}
+
+	fake.markDown()
+	if errno := data.Statfs(context.Background(), &out); errno != syscall.EIO {
+		t.Fatalf("statfs with lost connection = %v, want EIO", errno)
+	}
+	if got := fake.queryCount(); got != 2 {
+		t.Fatalf("lost connection queried source or returned retained value: count=%d, want 2", got)
+	}
+	if held := len(root.state.statfs); held != 0 {
+		t.Fatalf("lost connection retained %d capacity entries, want 0", held)
+	}
+	if errno := other.Statfs(context.Background(), &out); errno != syscall.EIO {
+		t.Fatalf("statfs of second path with lost connection = %v, want EIO", errno)
+	}
+
+	fake.recover()
+	fake.set(second)
+	if errno := data.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs after connection recovery: %v", errno)
+	}
+	assertStatfsOut(t, &out, second, "after recovery")
+	if got := fake.queryCount(); got != 3 {
+		t.Fatalf("recovered connection did not requery source: count=%d, want 3", got)
+	}
+}
+
+func TestStatfs__OpenHandleSharesRetentionWithSameLiteralPath(t *testing.T) {
+	root, mapped := sourceRoot(t, &Layout{})
+	dataPath := filepath.Join(t.TempDir(), "project", "data")
+	remoteDir(t, mapped, dataPath)
+	fake := &statfsRemote{mappedRemote: mapped}
+	root.lay.Remote = fake
+	node, _ := lookupNode(t, root, dataPath)
+	base := time.Unix(1_700_000_000, 0)
+	now := base
+	root.state.now = func() time.Time { return now }
+
+	first := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 100, Bfree: 60, Bavail: 50, Files: 20, Ffree: 10, Namelen: 255}
+	second := proto.Statfs{Bsize: 4096, Frsize: 4096, Blocks: 200, Bfree: 150, Bavail: 140, Files: 40, Ffree: 30, Namelen: 128}
+	fake.set(first)
+	var out fuse.StatfsOut
+	if errno := node.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs path: %v", errno)
+	}
+
+	fh, _, errno := node.OpendirHandle(context.Background(), uint32(os.O_RDONLY))
+	if errno != 0 {
+		t.Fatalf("open handle: %v", errno)
+	}
+	defer fh.(*handle).Release(context.Background())
+
+	fake.set(second)
+	now = base.Add(StatfsRetention - time.Nanosecond)
+	if errno := node.Statfs(context.Background(), &out); errno != 0 {
+		t.Fatalf("statfs through handle inside window: %v", errno)
+	}
+	assertStatfsOut(t, &out, first, "path/handle shared hit")
+	if got := fake.queryCount(); got != 1 {
+		t.Fatalf("path and handle did not share capacity result: count=%d, want 1", got)
 	}
 }
 
