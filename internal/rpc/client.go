@@ -4,6 +4,7 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -461,8 +462,9 @@ func (c *FS) registerLocked() (chan fxResult, uint32, net.Conn, uint64) {
 }
 
 func (c *FS) readLoop(conn net.Conn, gen uint64) {
+	fr := proto.NewFrameReader(conn)
 	for {
-		f, err := proto.ReadFrame(conn)
+		f, err := fr.ReadFrame()
 		if err != nil {
 			// Only the reader of the current generation may reset the
 			// connection; a stale reader from a replaced connection must not
@@ -490,6 +492,11 @@ func (c *FS) readLoop(conn net.Conn, gen uint64) {
 		resp, err := proto.DecodeFxResp(f.Payload)
 		if err != nil {
 			continue
+		}
+		// KData's bytes alias the frame reader's reusable payload buffer; the
+		// reply outlives this loop iteration, so give it its own copy.
+		if resp.Kind == proto.KData {
+			resp.Data = bytes.Clone(resp.Data)
 		}
 		c.mu.Lock()
 		if c.conn != conn || c.gen != gen {

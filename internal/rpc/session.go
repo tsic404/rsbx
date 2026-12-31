@@ -120,7 +120,7 @@ func runSessionWithHooks(ctx context.Context, dial func(context.Context) (net.Co
 	go func() {
 		defer stdinWg.Done()
 		defer releaseRead()
-		buf := make([]byte, 32<<10)
+		buf := make([]byte, proto.StreamChunkSize)
 		for {
 			n, err := src.Read(buf)
 			select {

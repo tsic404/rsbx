@@ -6,6 +6,7 @@
 package proto
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -156,6 +157,10 @@ const (
 	MaxFrame = 32 << 20
 	// MaxIO caps one Pread/Pwrite payload; transfers are chunked below MaxFrame.
 	MaxIO = 1 << 20
+	// StreamChunkSize bounds one read or frame of streaming data. It is larger
+	// than the old 32KiB chunk to amortize frame headers, but still below MaxIO
+	// so a single buffered transfer stays within the protocol's I/O cap.
+	StreamChunkSize = 256 << 10
 )
 
 const smallFSFramePayload = 512
@@ -181,6 +186,46 @@ func ReadFrame(r io.Reader) (Frame, error) {
 	p := make([]byte, n)
 	if _, err := io.ReadFull(r, p); err != nil {
 		return Frame{}, err
+	}
+	return Frame{Type: h[4], Payload: p}, nil
+}
+
+// FrameReader reads frames from one stream. Its buffered reader coalesces the
+// five-byte header with the payload where the buffer has room, and its payload
+// buffer is reused between frames. A returned Frame's Payload aliases that
+// buffer and is valid only until the next ReadFrame call; a caller that keeps
+// the bytes must copy them.
+type FrameReader struct {
+	r   *bufio.Reader
+	buf []byte
+}
+
+func NewFrameReader(r io.Reader) *FrameReader {
+	return &FrameReader{r: bufio.NewReaderSize(r, 32<<10)}
+}
+
+func (fr *FrameReader) ReadFrame() (Frame, error) {
+	var h [5]byte
+	if _, err := io.ReadFull(fr.r, h[:]); err != nil {
+		return Frame{}, err
+	}
+	n := int(binary.BigEndian.Uint32(h[:4]))
+	if n > MaxFrame {
+		return Frame{}, fmt.Errorf("frame too large (%d bytes)", n)
+	}
+	if cap(fr.buf) < n {
+		fr.buf = make([]byte, n)
+	} else {
+		fr.buf = fr.buf[:n]
+	}
+	if _, err := io.ReadFull(fr.r, fr.buf); err != nil {
+		return Frame{}, err
+	}
+	p := fr.buf
+	// Streams carry frames at most MaxIO bytes; do not pin a larger buffer for
+	// the rest of the connection when one oversized frame arrives.
+	if cap(fr.buf) > MaxIO {
+		fr.buf = nil
 	}
 	return Frame{Type: h[4], Payload: p}, nil
 }

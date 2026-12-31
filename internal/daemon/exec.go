@@ -179,7 +179,7 @@ func (s *Server) execPipes(c net.Conn, req *proto.ExecReq, sess *session) {
 	pumps.Add(2)
 	pump := func(r *os.File, typ byte) {
 		defer pumps.Done()
-		buf := make([]byte, 32<<10)
+		buf := make([]byte, proto.StreamChunkSize)
 		for {
 			n, err := r.Read(buf)
 			if n > 0 && !send(typ, buf[:n]) {
@@ -326,7 +326,7 @@ func (s *Server) execTTY(c net.Conn, req *proto.ExecReq, sess *session) {
 	pumpDone := make(chan struct{})
 	go func() {
 		defer close(pumpDone)
-		buf := make([]byte, 32<<10)
+		buf := make([]byte, proto.StreamChunkSize)
 		for {
 			n, err := master.Read(buf)
 			if n > 0 && !send(proto.TTty, buf[:n]) {
