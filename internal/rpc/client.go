@@ -181,6 +181,21 @@ type FS struct {
 	debugHandles map[uint64]string
 	closeOnce    sync.Once
 	closeErr     error
+
+	// Write batching (C-31) and write-path observation share the handle map:
+	// admission needs to know which path a writable handle was opened for,
+	// and the observer needs to know whether a close belongs to a write path.
+	batchTargets []string
+	handles      map[uint64]*batchHandle
+	inflight     []*inflightOp
+	batch        *batchRun
+	batches      map[uint32]*batchRun
+	capCh        chan struct{}
+	capSettled   bool
+	capSupported bool
+	proofGen     uint64
+	sessionErr   error
+	obs          *writeObserver
 }
 
 // fxResult is one request's outcome. The error travels with the reply so a
@@ -199,7 +214,60 @@ const connectionCauseWait = 200 * time.Millisecond
 // NewFS returns a session client that connects lazily until Close is called.
 func NewFS(t Target) *FS {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &FS{dial: t.DialContext, ctx: ctx, cancel: cancel, pending: make(map[uint32]chan fxResult)}
+	return &FS{dial: t.DialContext, ctx: ctx, cancel: cancel, pending: make(map[uint32]chan fxResult),
+		handles: map[uint64]*batchHandle{}, batches: map[uint32]*batchRun{}}
+}
+
+// SetWriteBatch enables C-31 write batching for writes whose opened path lies
+// under one of targets. It must be called before the first request; an empty
+// list keeps batching off.
+func (c *FS) SetWriteBatch(targets []string) {
+	c.mu.Lock()
+	if len(targets) == 0 {
+		c.batchTargets = nil
+	} else {
+		c.batchTargets = append([]string(nil), targets...)
+	}
+	c.mu.Unlock()
+}
+
+// EnableWriteObservation attaches an RSBX_WRITE_OBSERVATION report at path.
+// The report is published by the process that owns the filesystem worker.
+func (c *FS) EnableWriteObservation(path, sessionID string) {
+	if path == "" {
+		return
+	}
+	c.mu.Lock()
+	c.obs = newWriteObserver(path, sessionID, nil)
+	c.mu.Unlock()
+}
+
+// SetWriteObservationSessionID names the session in the report.
+func (c *FS) SetWriteObservationSessionID(sessionID string) {
+	c.mu.Lock()
+	if c.obs != nil {
+		c.obs.sessionID = sessionID
+	}
+	c.mu.Unlock()
+}
+
+// PublishWriteObservation writes the report once, if observation is enabled.
+func (c *FS) PublishWriteObservation() error {
+	c.mu.Lock()
+	obs := c.obs
+	c.mu.Unlock()
+	if obs == nil {
+		return nil
+	}
+	return obs.Publish()
+}
+
+// WriteObservationSnapshot returns the current report records for checks.
+func (c *FS) WriteObservationSnapshot() WriteObservation {
+	c.mu.Lock()
+	obs := c.obs
+	c.mu.Unlock()
+	return obs.Snapshot()
 }
 
 // OnLost registers fn to run whenever a live connection is lost. Callbacks run
@@ -281,9 +349,15 @@ func (c *FS) OnWatchFailure(fn func()) {
 
 // Do performs one filesystem request.
 func (c *FS) Do(req *proto.FxReq) (*proto.FxResp, error) {
+	return c.doRequest(req)
+}
+
+// doOnce performs one request on the current connection and returns the raw
+// result along with whether it was actually emitted and how it ended.
+func (c *FS) doOnce(req *proto.FxReq) (*proto.FxResp, error, singleMeta) {
 	ch, id, conn, gen, err := c.register()
 	if err != nil {
-		return nil, err
+		return nil, err, singleMeta{}
 	}
 	req.ID = id
 	c.mu.Lock()
@@ -298,54 +372,61 @@ func (c *FS) Do(req *proto.FxReq) (*proto.FxResp, error) {
 		logged.Path = debugPath
 		debug(logged)
 	}
+	return c.doSingleRequest(req, ch, conn, gen)
+}
+
+// doSingleRequest emits one request frame on an already registered pending
+// slot and waits for its reply.
+func (c *FS) doSingleRequest(req *proto.FxReq, ch chan fxResult, conn net.Conn, gen uint64) (*proto.FxResp, error, singleMeta) {
+	meta := singleMeta{}
 	c.wmu.Lock()
 	if c.ctx.Err() != nil {
 		c.wmu.Unlock()
-		return nil, net.ErrClosed
+		return nil, net.ErrClosed, meta
 	}
+	meta.sendMS = c.obsNow()
 	werr := proto.WriteFxReq(conn, req)
 	c.wmu.Unlock()
 	if werr != nil {
+		meta.emitted = true
 		// A refused peer says why in its last readable bytes, so give the
 		// reader a moment to deliver that verdict for this request before the
 		// connection is torn down. Otherwise the caller sees only the write
 		// symptom (a reset or a broken pipe), which names no cause.
 		if res, ok := c.readerVerdict(ch); ok {
 			if c.ctx.Err() != nil {
-				return nil, net.ErrClosed
+				meta.outcome = "no_reply"
+				return nil, net.ErrClosed, meta
 			}
-			return nil, res
+			meta.outcome = "no_reply"
+			return nil, res, meta
 		}
 		c.dropConn(conn, gen, werr)
+		meta.outcome = "no_reply"
 		if c.ctx.Err() != nil {
-			return nil, net.ErrClosed
+			return nil, net.ErrClosed, meta
 		}
-		return nil, fmt.Errorf("rsbx: filesystem connection lost: %w", werr)
+		return nil, fmt.Errorf("rsbx: filesystem connection lost: %w", werr), meta
 	}
+	meta.emitted = true
 	select {
 	case <-c.ctx.Done():
-		return nil, net.ErrClosed
+		meta.outcome = "no_reply"
+		return nil, net.ErrClosed, meta
 	case res, ok := <-ch:
 		if !ok {
+			meta.outcome = "no_reply"
 			if c.ctx.Err() != nil {
-				return nil, net.ErrClosed
+				return nil, net.ErrClosed, meta
 			}
-			return nil, errors.New("rsbx: filesystem connection lost")
+			return nil, errors.New("rsbx: filesystem connection lost"), meta
 		}
 		if res.err != nil {
-			return nil, res.err
+			meta.outcome = "no_reply"
+			return nil, res.err, meta
 		}
-		resp := res.resp
-		c.debugNote(req, resp)
-		c.markStale(resp)
-		if resp.Kind == proto.KErr || resp.Errno != 0 {
-			errno := syscall.Errno(resp.Errno)
-			if errno == 0 {
-				errno = errnoOf(resp.Err)
-			}
-			return resp, errno
-		}
-		return resp, nil
+		meta.outcome = "reply"
+		return res.resp, nil, meta
 	}
 }
 
@@ -383,6 +464,11 @@ func (c *FS) register() (chan fxResult, uint32, net.Conn, uint64, error) {
 		c.mu.Unlock()
 		return nil, 0, nil, 0, net.ErrClosed
 	}
+	if c.sessionErr != nil {
+		err := c.sessionErr
+		c.mu.Unlock()
+		return nil, 0, nil, 0, err
+	}
 	if c.conn != nil {
 		ch, id, conn, gen := c.registerLocked()
 		c.mu.Unlock()
@@ -396,6 +482,11 @@ func (c *FS) register() (chan fxResult, uint32, net.Conn, uint64, error) {
 	if c.closed {
 		c.mu.Unlock()
 		return nil, 0, nil, 0, net.ErrClosed
+	}
+	if c.sessionErr != nil {
+		err := c.sessionErr
+		c.mu.Unlock()
+		return nil, 0, nil, 0, err
 	}
 	if c.conn == nil {
 		c.mu.Unlock()
@@ -434,6 +525,27 @@ func (c *FS) register() (chan fxResult, uint32, net.Conn, uint64, error) {
 			if werr != nil {
 				conn.Close()
 				return nil, 0, nil, 0, fmt.Errorf("rsbx: open session watcher: %w", werr)
+			}
+		}
+		// Capability negotiation runs only when the opt-in write batching is
+		// configured, so an unconfigured session stays wire-compatible with a
+		// peer that predates the frame. The daemon acknowledges before any
+		// request result, and nothing batches until that acknowledgement is
+		// read.
+		c.mu.Lock()
+		capCh := make(chan struct{})
+		c.capCh = capCh
+		c.capSettled = false
+		c.capSupported = false
+		batchTargets := append([]string(nil), c.batchTargets...)
+		c.mu.Unlock()
+		if len(batchTargets) != 0 {
+			c.wmu.Lock()
+			werr := proto.WriteFrame(conn, proto.TCap, proto.CapPayload(proto.CapWriteBatch))
+			c.wmu.Unlock()
+			if werr != nil {
+				conn.Close()
+				return nil, 0, nil, 0, fmt.Errorf("rsbx: announce write batch capability: %w", werr)
 			}
 		}
 		c.mu.Lock()
@@ -482,6 +594,23 @@ func (c *FS) readLoop(conn net.Conn, gen uint64) {
 			if derr == nil {
 				c.deliverWatch(kind, names)
 			}
+			continue
+		}
+		if f.Type == proto.TCapAck {
+			caps, derr := proto.DecodeCap(f.Payload)
+			c.mu.Lock()
+			if c.conn == conn && c.gen == gen && !c.capSettled {
+				c.capSettled = true
+				c.capSupported = derr == nil && caps&proto.CapWriteBatch != 0
+				if c.capCh != nil {
+					close(c.capCh)
+				}
+			}
+			c.mu.Unlock()
+			continue
+		}
+		if f.Type == proto.TBatchResp {
+			c.handleBatchResp(conn, gen, f.Payload)
 			continue
 		}
 		if f.Type != proto.TFxResp {
@@ -590,12 +719,40 @@ func (c *FS) dropConn(conn net.Conn, gen uint64, cause error) {
 	// The next connection starts from whatever epoch its session reports; the
 	// retained results this one answered for are already being dropped.
 	c.epoch = 0
+	// Every handle belonged to this connection's daemon-side descriptor
+	// table, which dies with it.
+	c.handles = map[uint64]*batchHandle{}
+	c.settleCapLocked(false)
+	var batchDones []*batchRun
 	for id, ch := range c.pending {
 		delete(c.pending, id)
 		ch <- fxResult{err: fmt.Errorf("rsbx: filesystem connection lost: %w", cause)}
 	}
+	sentUnresolved := false
+	for id, b := range c.batches {
+		if b.conn == conn && b.gen == gen {
+			if b.started {
+				sentUnresolved = true
+			}
+			delete(c.batches, id)
+			batchDones = append(batchDones, c.resolveBatchLocked(b, "no_reply"))
+		}
+	}
+	if sentUnresolved && c.sessionErr == nil {
+		c.sessionErr = errors.New("rsbx: filesystem session terminated after a sent batch lost its reply")
+	}
+	if c.batch != nil && c.batch.conn == conn && c.batch.gen == gen {
+		b := c.batch
+		c.batch = nil
+		batchDones = append(batchDones, c.resolveBatchLocked(b, "no_reply"))
+	}
 	lost := append([]func(){}, c.onLost...)
 	c.mu.Unlock()
+	for _, b := range batchDones {
+		if b != nil {
+			b.abortRun()
+		}
+	}
 	for _, fn := range lost {
 		fn()
 	}
@@ -614,7 +771,23 @@ func (c *FS) Close() error {
 		c.gen++
 		pending := c.pending
 		c.pending = nil
+		c.handles = map[uint64]*batchHandle{}
+		c.settleCapLocked(false)
+		var batchDones []*batchRun
+		for id, b := range c.batches {
+			delete(c.batches, id)
+			batchDones = append(batchDones, c.resolveBatchLocked(b, "no_reply"))
+		}
+		if c.batch != nil {
+			batchDones = append(batchDones, c.resolveBatchLocked(c.batch, "no_reply"))
+			c.batch = nil
+		}
 		c.mu.Unlock()
+		for _, b := range batchDones {
+			if b != nil {
+				b.abortRun()
+			}
+		}
 		for _, ch := range pending {
 			close(ch)
 		}

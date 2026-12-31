@@ -34,6 +34,8 @@ type contentCacheRemote struct {
 	onWatchFail  []func()
 	onLost       []func()
 	onForget     []func([]string)
+	blockRead    chan struct{}
+	readEntered  chan struct{}
 }
 
 func (r *contentCacheRemote) Do(req *proto.FxReq) (*proto.FxResp, error) {
@@ -59,11 +61,16 @@ func (r *contentCacheRemote) ReadFile(p string) ([]byte, proto.Attr, error) {
 	r.mu.Lock()
 	r.readFiles++
 	down, tamper := r.down, r.tamperRead
+	block, entered := r.blockRead, r.readEntered
 	r.mu.Unlock()
 	if down {
 		return nil, proto.Attr{}, errContentCacheDown
 	}
 	data, attr, err := r.mappedRemote.ReadFile(p)
+	if block != nil {
+		close(entered)
+		<-block
+	}
 	if err == nil && tamper {
 		attr.Ino++
 	}
@@ -610,6 +617,88 @@ func TestRemoteContentCache__CommandForgetInvalidatesContent(t *testing.T) {
 	}
 }
 
+func TestRemoteContentCache__InvalidateDuringRefreshDoesNotRepublishStaleSnapshot(t *testing.T) {
+	root, remote, state := newContentCacheRoot(t, policyForTest([]string{"/skills"}, 1<<20, 30*time.Second))
+	daemonFile(t, remote.mappedRemote, "/skills/a", []byte("old!"), 0o644)
+	node, _ := lookupNode(t, root, "/skills/a")
+	remote.mu.Lock()
+	remote.blockRead = make(chan struct{})
+	remote.readEntered = make(chan struct{})
+	remote.mu.Unlock()
+	type openResult struct {
+		h     fs.FileHandle
+		errno syscall.Errno
+	}
+	done := make(chan openResult, 1)
+	go func() {
+		h, _, errno := node.Open(context.Background(), uint32(os.O_RDONLY))
+		done <- openResult{h, errno}
+	}()
+	select {
+	case <-remote.readEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh never reached the blocked remote read")
+	}
+	if err := os.WriteFile(remote.host("/skills/a"), []byte("new!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the write path's cache disposition while the refresh is in flight.
+	state.forgetPath("/skills/a")
+	remote.mu.Lock()
+	block := remote.blockRead
+	remote.blockRead = nil
+	remote.readEntered = nil
+	remote.mu.Unlock()
+	close(block)
+	select {
+	case res := <-done:
+		if res.errno != 0 {
+			t.Fatalf("open after refresh: %v", res.errno)
+		}
+		if res.h != nil {
+			_ = res.h.(*handle).Release(context.Background())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("open did not finish after refresh release")
+	}
+	if cacheEntry(t, state, "/skills/a") {
+		t.Fatal("a refresh that began before invalidation republished the old snapshot")
+	}
+	state.cacheMu.Lock()
+	_, hasResolved := state.resolved["/skills/a"]
+	state.cacheMu.Unlock()
+	if hasResolved {
+		t.Fatal("a refresh that began before invalidation republished old metadata")
+	}
+	fresh, _ := lookupNode(t, root, "/skills/a")
+	if got := string(readAllFromNode(t, fresh)); got != "new!" {
+		t.Fatalf("read after invalidation = %q, want new!", got)
+	}
+}
+
+func TestMountStateStaleWatermark__RejectsLateMetadataAndListing(t *testing.T) {
+	root, remote, state := newContentCacheRoot(t, policyForTest([]string{"/skills"}, 1<<20, 30*time.Second))
+	daemonFile(t, remote.mappedRemote, "/skills/a", []byte("old!"), 0o644)
+	_ = root
+	sent := state.beginRequest()
+	state.forgetPath("/skills/a")
+	attr := proto.Attr{Mode: proto.SIFREG | 0o644, Ino: 42, Dev: 1, Size: 4}
+	state.retainResolve("/skills/a", backing{kind: sourceRemote, attr: attr}, false, false, sent)
+	state.cacheMu.Lock()
+	_, resolved := state.resolved["/skills/a"]
+	state.cacheMu.Unlock()
+	if resolved {
+		t.Fatal("metadata reply from before invalidation was retained")
+	}
+	state.retainListing(dirID{dev: 1, ino: 7}, "/skills", []proto.DirEntry{{Name: "a", Mode: proto.SIFREG, Attr: attr}}, false, sent)
+	state.cacheMu.Lock()
+	_, listed := state.listings[dirID{dev: 1, ino: 7}]
+	state.cacheMu.Unlock()
+	if listed {
+		t.Fatal("listing from before invalidation was retained")
+	}
+}
+
 func TestRemoteContentCache__SessionsDoNotShareEntries(t *testing.T) {
 	shared := t.TempDir()
 	rootA, remoteA, _ := newContentCacheRootAt(t, shared, policyForTest([]string{"/skills"}, 1<<20, 30*time.Second))
@@ -875,5 +964,357 @@ func TestRemoteContentCache__StatDeleteInvalidatesCachedContent(t *testing.T) {
 	}
 	if cacheEntry(t, state, "/skills/a") {
 		t.Fatal("remote ENOENT left a stale cache entry")
+	}
+}
+
+func TestRemoteContentCache__WriteInvalidatesHardlinkAliasAndParentListing(t *testing.T) {
+	root, remote, state := newContentCacheRoot(t, policyForTest([]string{"/skills"}, 1<<20, time.Minute))
+	daemonFile(t, remote.mappedRemote, "/skills/d1/a", []byte("old"), 0o644)
+	if err := os.MkdirAll(remote.host("/skills/d2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(remote.host("/skills/d1/a"), remote.host("/skills/d2/b")); err != nil {
+		t.Fatal(err)
+	}
+	nodeA, _ := lookupNode(t, root, "/skills/d1/a")
+	nodeB, _ := lookupNode(t, root, "/skills/d2/b")
+	if got := string(readAllFromNode(t, nodeA)); got != "old" {
+		t.Fatalf("initial a = %q", got)
+	}
+	if got := string(readAllFromNode(t, nodeB)); got != "old" {
+		t.Fatalf("initial b = %q", got)
+	}
+	if !cacheEntry(t, state, "/skills/d1/a") || !cacheEntry(t, state, "/skills/d2/b") {
+		t.Fatal("hardlink aliases were not both cached before the write")
+	}
+	dir1, _ := lookupNode(t, root, "/skills/d1")
+	dir2, _ := lookupNode(t, root, "/skills/d2")
+	readListing := func(node *Node) {
+		h, _, errno := node.OpendirHandle(context.Background(), uint32(os.O_RDONLY))
+		if errno != 0 {
+			t.Fatalf("open dir handle %s: %v", node.currentPath(), errno)
+		}
+		_, errno = node.Readdir(context.Background())
+		_ = h.(*handle).Release(context.Background())
+		if errno != 0 {
+			t.Fatalf("prewarm listing %s: %v", node.currentPath(), errno)
+		}
+	}
+	readListing(dir1)
+	readListing(dir2)
+	listingAliasSize := func() (uint64, bool) {
+		state.cacheMu.Lock()
+		defer state.cacheMu.Unlock()
+		id := dirID{dev: dir2.src.attr.Dev, ino: dir2.src.attr.Ino}
+		held, ok := state.listings[id]
+		if !ok {
+			return 0, false
+		}
+		for _, entry := range held.ents {
+			if entry.Name == "b" {
+				return entry.Attr.Size, true
+			}
+		}
+		return 0, false
+	}
+	if size, ok := listingAliasSize(); !ok || size != uint64(len("old")) {
+		t.Fatalf("prewarmed d2 listing alias size = %d ok=%v, want %d", size, ok, len("old"))
+	}
+	heldB, _, errno := nodeB.Open(context.Background(), uint32(os.O_RDONLY))
+	if errno != 0 {
+		t.Fatalf("open held read handle on b: %v", errno)
+	}
+	if got := handleContent(t, nodeB, heldB); got != "old" {
+		t.Fatalf("held read handle before write = %q", got)
+	}
+	h, _, errno := nodeA.Open(context.Background(), uint32(os.O_RDWR))
+	if errno != 0 {
+		t.Fatalf("open writable a: %v", errno)
+	}
+	defer h.(*handle).Release(context.Background())
+	if _, errno := nodeA.Write(context.Background(), h, []byte("new!"), 0); errno != 0 {
+		t.Fatalf("write a: %v", errno)
+	}
+	if cacheEntry(t, state, "/skills/d2/b") || cacheEntry(t, state, "/skills/d1/a") {
+		t.Fatal("write left a hardlink alias cached")
+	}
+	nodeBFresh, _ := lookupNode(t, root, "/skills/d2/b")
+	if got := string(readAllFromNode(t, nodeBFresh)); got != "new!" {
+		t.Fatalf("alias read after write = %q, want new!", got)
+	}
+	var out fuse.AttrOut
+	if errno := nodeBFresh.Getattr(context.Background(), nil, &out); errno != 0 {
+		t.Fatalf("alias stat after write: %v", errno)
+	}
+	if out.Size != 4 {
+		t.Fatalf("alias stat size after write = %d, want 4", out.Size)
+	}
+	if size, ok := listingAliasSize(); ok {
+		t.Fatalf("write retained the alias parent listing with size %d", size)
+	}
+	readListing(dir2)
+	if size, ok := listingAliasSize(); !ok || size != 4 {
+		t.Fatalf("refetched d2 listing alias size = %d ok=%v, want 4", size, ok)
+	}
+	if got := handleContent(t, nodeB, heldB); got != "old" {
+		t.Fatalf("held read handle changed after write: %q", got)
+	}
+}
+
+func TestRemoteContentCache__WriteFromNonCachePathInvalidatesCachedAlias(t *testing.T) {
+	root, remote, state := newContentCacheRoot(t, policyForTest([]string{"/skills"}, 1<<20, time.Minute))
+	daemonFile(t, remote.mappedRemote, "/skills/d2/b", []byte("old"), 0o644)
+	if err := os.MkdirAll(remote.host("/plain"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(remote.host("/skills/d2/b"), remote.host("/plain/a")); err != nil {
+		t.Fatal(err)
+	}
+	nodeAlias, _ := lookupNode(t, root, "/skills/d2/b")
+	if got := string(readAllFromNode(t, nodeAlias)); got != "old" {
+		t.Fatalf("initial alias = %q", got)
+	}
+	if !cacheEntry(t, state, "/skills/d2/b") {
+		t.Fatal("alias was not cached before the write")
+	}
+	aliasDir, _ := lookupNode(t, root, "/skills/d2")
+	readListing := func(node *Node) {
+		h, _, errno := node.OpendirHandle(context.Background(), uint32(os.O_RDONLY))
+		if errno != 0 {
+			t.Fatalf("open dir handle %s: %v", node.currentPath(), errno)
+		}
+		_, errno = node.Readdir(context.Background())
+		_ = h.(*handle).Release(context.Background())
+		if errno != 0 {
+			t.Fatalf("read listing %s: %v", node.currentPath(), errno)
+		}
+	}
+	readListing(aliasDir)
+	listingAliasSize := func() (uint64, bool) {
+		state.cacheMu.Lock()
+		defer state.cacheMu.Unlock()
+		id := dirID{dev: aliasDir.src.attr.Dev, ino: aliasDir.src.attr.Ino}
+		held, ok := state.listings[id]
+		if !ok {
+			return 0, false
+		}
+		for _, entry := range held.ents {
+			if entry.Name == "b" {
+				return entry.Attr.Size, true
+			}
+		}
+		return 0, false
+	}
+	if size, ok := listingAliasSize(); !ok || size != 3 {
+		t.Fatalf("prewarmed alias listing size = %d ok=%v, want 3", size, ok)
+	}
+	plainDir, _ := lookupNode(t, root, "/plain")
+	readListing(plainDir)
+	plainID := dirID{dev: plainDir.src.attr.Dev, ino: plainDir.src.attr.Ino}
+	plainEntrySize := func() (uint64, bool) {
+		state.cacheMu.Lock()
+		defer state.cacheMu.Unlock()
+		held, ok := state.listings[plainID]
+		if !ok {
+			return 0, false
+		}
+		for _, entry := range held.ents {
+			if entry.Name == "a" {
+				return entry.Attr.Size, true
+			}
+		}
+		return 0, false
+	}
+	if size, ok := plainEntrySize(); !ok || size != 3 {
+		t.Fatalf("prewarmed plain listing size = %d ok=%v, want 3", size, ok)
+	}
+	countList := func() int {
+		n := 0
+		for _, req := range remote.mappedRemote.calls {
+			if req.Op == proto.FxList {
+				n++
+			}
+		}
+		return n
+	}
+	heldRead, _, errno := nodeAlias.Open(context.Background(), uint32(os.O_RDONLY))
+	if errno != 0 {
+		t.Fatalf("open held alias read handle: %v", errno)
+	}
+	if got := handleContent(t, nodeAlias, heldRead); got != "old" {
+		t.Fatalf("held alias handle before write = %q", got)
+	}
+	nodeWrite, _ := lookupNode(t, root, "/plain/a")
+	var warm fuse.AttrOut
+	if errno := nodeWrite.Getattr(context.Background(), nil, &warm); errno != 0 {
+		t.Fatalf("warm stat /plain/a: %v", errno)
+	}
+	state.cacheMu.Lock()
+	_, warmPlainResolved := state.resolved["/plain/a"]
+	state.cacheMu.Unlock()
+	if !warmPlainResolved {
+		t.Fatal("precondition: /plain/a metadata was not warm")
+	}
+	writeHandle, _, errno := nodeWrite.Open(context.Background(), uint32(os.O_RDWR))
+	if errno != 0 {
+		t.Fatalf("open write handle /plain/a: %v", errno)
+	}
+	defer writeHandle.(*handle).Release(context.Background())
+	if _, errno := nodeWrite.Write(context.Background(), writeHandle, []byte("new!"), 0); errno != 0 {
+		t.Fatalf("write /plain/a: %v", errno)
+	}
+	if cacheEntry(t, state, "/skills/d2/b") {
+		t.Fatal("write through non-cache path left the cached alias entry")
+	}
+	aliasFresh, _ := lookupNode(t, root, "/skills/d2/b")
+	if got := string(readAllFromNode(t, aliasFresh)); got != "new!" {
+		t.Fatalf("alias first read after write = %q, want new!", got)
+	}
+	var out fuse.AttrOut
+	if errno := aliasFresh.Getattr(context.Background(), nil, &out); errno != 0 {
+		t.Fatalf("alias stat after write: %v", errno)
+	}
+	if out.Size != 4 {
+		t.Fatalf("alias stat size after write = %d, want 4", out.Size)
+	}
+	if size, ok := listingAliasSize(); ok {
+		t.Fatalf("write retained the alias parent listing with size %d", size)
+	}
+	if size, ok := plainEntrySize(); !ok || size != 3 {
+		t.Fatalf("non-cache parent listing after write size = %d ok=%v, want retained 3", size, ok)
+	}
+	listsBefore := countList()
+	readListing(plainDir)
+	if countList() != listsBefore {
+		t.Fatalf("non-cache parent enumeration hit daemon: %d new FxList calls", countList()-listsBefore)
+	}
+	state.cacheMu.Lock()
+	_, keptPlainResolved := state.resolved["/plain/a"]
+	state.cacheMu.Unlock()
+	if !keptPlainResolved {
+		t.Fatal("write through non-cache path dropped the unlocked parent metadata")
+	}
+	callsBefore := len(remote.mappedRemote.calls)
+	if errno := nodeWrite.Getattr(context.Background(), nil, &warm); errno != 0 {
+		t.Fatalf("stat /plain/a after write: %v", errno)
+	}
+	if len(remote.mappedRemote.calls) != callsBefore {
+		t.Fatalf("non-cache stat after write hit daemon: %d new calls", len(remote.mappedRemote.calls)-callsBefore)
+	}
+	readListing(aliasDir)
+	if size, ok := listingAliasSize(); !ok || size != 4 {
+		t.Fatalf("refetched alias listing size = %d ok=%v, want 4", size, ok)
+	}
+	if got := handleContent(t, nodeAlias, heldRead); got != "old" {
+		t.Fatalf("held alias read handle changed after write: %q", got)
+	}
+}
+
+func TestRemoteWrite__ReadCacheOffKeepsWarmMetadataAndListing(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, node *Node)
+	}{
+		{"plain write", func(t *testing.T, node *Node) {
+			h, _, errno := node.Open(context.Background(), uint32(os.O_RDWR))
+			if errno != 0 {
+				t.Fatalf("open /plain/a: %v", errno)
+			}
+			defer h.(*handle).Release(context.Background())
+			if _, errno := node.Write(context.Background(), h, []byte("new!"), 0); errno != 0 {
+				t.Fatalf("write /plain/a: %v", errno)
+			}
+		}},
+		{"truncate on open", func(t *testing.T, node *Node) {
+			h, _, errno := node.Open(context.Background(), uint32(os.O_WRONLY|os.O_TRUNC))
+			if errno != 0 {
+				t.Fatalf("open /plain/a trunc: %v", errno)
+			}
+			defer h.(*handle).Release(context.Background())
+		}},
+		{"setattr size", func(t *testing.T, node *Node) {
+			in := &fuse.SetAttrIn{}
+			in.Valid, in.Size = fuse.FATTR_SIZE, 2
+			var out fuse.AttrOut
+			if errno := node.Setattr(context.Background(), nil, in, &out); errno != 0 {
+				t.Fatalf("truncate /plain/a: %v", errno)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, remote, state := newContentCacheRoot(t, nil)
+			if state.content != nil {
+				t.Fatal("test wants the read cache off")
+			}
+			daemonFile(t, remote.mappedRemote, "/plain/a", []byte("old"), 0o644)
+			node, _ := lookupNode(t, root, "/plain/a")
+			var attr fuse.AttrOut
+			if errno := node.Getattr(context.Background(), nil, &attr); errno != 0 {
+				t.Fatalf("warm stat /plain/a: %v", errno)
+			}
+			if attr.Size != 3 {
+				t.Fatalf("warm stat size = %d, want 3", attr.Size)
+			}
+			dir, _ := lookupNode(t, root, "/plain")
+			readListing := func() {
+				h, _, errno := dir.OpendirHandle(context.Background(), uint32(os.O_RDONLY))
+				if errno != 0 {
+					t.Fatalf("open dir handle /plain: %v", errno)
+				}
+				_, errno = dir.Readdir(context.Background())
+				_ = h.(*handle).Release(context.Background())
+				if errno != 0 {
+					t.Fatalf("read listing /plain: %v", errno)
+				}
+			}
+			readListing()
+			id := dirID{dev: dir.src.attr.Dev, ino: dir.src.attr.Ino}
+			state.cacheMu.Lock()
+			_, warmed := state.resolved["/plain/a"]
+			_, warmListing := state.listings[id]
+			stale := state.staleAfter
+			state.cacheMu.Unlock()
+			if !warmed || !warmListing {
+				t.Fatalf("precondition: resolved=%v listing=%v, want both warm", warmed, warmListing)
+			}
+			countOp := func(op byte) int {
+				n := 0
+				for _, req := range remote.mappedRemote.calls {
+					if req.Op == op {
+						n++
+					}
+				}
+				return n
+			}
+			stats, lists, hpaths := countOp(proto.FxStat), countOp(proto.FxList), countOp(proto.FxHpath)
+			tc.mutate(t, node)
+			if countOp(proto.FxStat) != stats || countOp(proto.FxList) != lists || countOp(proto.FxHpath) != hpaths {
+				t.Fatalf("write issued metadata RPCs: stat %d->%d list %d->%d hpath %d->%d", stats, countOp(proto.FxStat), lists, countOp(proto.FxList), hpaths, countOp(proto.FxHpath))
+			}
+			state.cacheMu.Lock()
+			_, kept := state.resolved["/plain/a"]
+			_, keptListing := state.listings[id]
+			staleAfter := state.staleAfter
+			state.cacheMu.Unlock()
+			if !kept || !keptListing {
+				t.Fatalf("write dropped warm metadata: resolved=%v listing=%v", kept, keptListing)
+			}
+			if staleAfter != stale {
+				t.Fatalf("write advanced the stale watermark from %d to %d", stale, staleAfter)
+			}
+			statsBefore := len(remote.mappedRemote.calls)
+			if errno := node.Getattr(context.Background(), nil, &attr); errno != 0 {
+				t.Fatalf("stat after write: %v", errno)
+			}
+			if len(remote.mappedRemote.calls) != statsBefore {
+				t.Fatalf("stat after write hit the daemon: %d new calls", len(remote.mappedRemote.calls)-statsBefore)
+			}
+			listsBefore := countOp(proto.FxList)
+			readListing()
+			if countOp(proto.FxList) != listsBefore {
+				t.Fatalf("listing after write hit the daemon: %d new FxList calls", countOp(proto.FxList)-listsBefore)
+			}
+		})
 	}
 }

@@ -37,6 +37,8 @@ func statAt(*os.File, string) (syscall.Stat_t, bool) { return syscall.Stat_t{}, 
 
 func handleDirPath(*os.File) (string, bool) { return "", false }
 
+func handlePath(*os.File) (string, bool) { return "", false }
+
 func statTimes(st *syscall.Stat_t) (a, m, c syscall.Timespec) {
 	return st.Atimespec, st.Mtimespec, st.Ctimespec
 }

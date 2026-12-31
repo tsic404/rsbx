@@ -62,7 +62,156 @@ const (
 	// TWatchEvent is daemon -> client: a watcher invalidation or failure for
 	// the session's remote content cache.
 	TWatchEvent = 0x25
+	// TCap is client -> daemon: the capabilities this client announces on a
+	// filesystem connection. TCapAck is the daemon's answer, so both ends have
+	// explicitly confirmed a capability before it is used.
+	TCap    = 0x26
+	TCapAck = 0x27
+	// TBatchReq carries several already-admitted remote writes in one frame;
+	// TBatchResp returns one result per item, in the same order.
+	TBatchReq  = 0x28
+	TBatchResp = 0x29
 )
+
+const (
+	// CapWriteBatch announces support for the C-31 same-session write batch
+	// protocol. Any other bit is ignored, so later capabilities can be added
+	// without changing how this one is negotiated.
+	CapWriteBatch uint32 = 1 << 0
+)
+
+// CapPayload builds a TCap or TCapAck payload: a capability bitmask.
+func CapPayload(caps uint32) []byte {
+	var e Enc
+	e.U32(caps)
+	return e.B
+}
+
+// DecodeCap reads a capability bitmask. A malformed payload confirms nothing.
+func DecodeCap(p []byte) (uint32, error) {
+	if len(p) != 4 {
+		return 0, fmt.Errorf("capability payload must be 4 bytes")
+	}
+	d := &Dec{B: p}
+	return d.U32(), nil
+}
+
+// BatchReq is the client -> daemon frame carrying the items of one batch.
+type BatchReq struct {
+	ID    uint32
+	Items []*FxReq
+}
+
+// BatchResp is the daemon -> client frame carrying one result per item.
+type BatchResp struct {
+	ID    uint32
+	Items []*FxResp
+}
+
+// Encode writes the batch request in a self-delimiting form: each item is a
+// length-prefixed FxReq, so a malformed item is rejected without misreading the
+// ones after it.
+func (b *BatchReq) Encode() []byte {
+	var e Enc
+	e.U32(b.ID)
+	e.U32(uint32(len(b.Items)))
+	for _, item := range b.Items {
+		encoded := item.Encode()
+		e.U32(uint32(len(encoded)))
+		e.Raw(encoded)
+	}
+	return e.B
+}
+
+// DecodeBatchReq reads a batch request. The item count is bounded before any
+// allocation so a bad frame cannot request an unbounded slice.
+func DecodeBatchReq(p []byte) (*BatchReq, error) {
+	d := &Dec{B: p}
+	b := &BatchReq{ID: d.U32()}
+	n := int(d.U32())
+	if d.Err != nil {
+		return nil, d.Err
+	}
+	if n < 1 || n > 32 {
+		return nil, fmt.Errorf("batch item count %d out of range", n)
+	}
+	for i := 0; i < n; i++ {
+		size := int(d.U32())
+		if d.Err != nil {
+			return nil, d.Err
+		}
+		if size <= 0 || size > MaxFrame {
+			return nil, fmt.Errorf("batch item %d size %d out of range", i, size)
+		}
+		raw := d.Raw(size)
+		if d.Err != nil {
+			return nil, d.Err
+		}
+		item, err := DecodeFxReq(raw)
+		if err != nil {
+			return nil, err
+		}
+		b.Items = append(b.Items, item)
+	}
+	if d.Err != nil {
+		return nil, d.Err
+	}
+	if d.Off != len(p) {
+		return nil, fmt.Errorf("batch request contains trailing bytes")
+	}
+	return b, nil
+}
+
+// Encode writes the batch response as length-prefixed FxResp entries.
+func (b *BatchResp) Encode() []byte {
+	var e Enc
+	e.U32(b.ID)
+	e.U32(uint32(len(b.Items)))
+	for _, item := range b.Items {
+		encoded := item.Encode()
+		e.U32(uint32(len(encoded)))
+		e.Raw(encoded)
+	}
+	return e.B
+}
+
+// DecodeBatchResp reads a batch response.
+func DecodeBatchResp(p []byte) (*BatchResp, error) {
+	d := &Dec{B: p}
+	b := &BatchResp{ID: d.U32()}
+	n := int(d.U32())
+	if d.Err != nil {
+		return nil, d.Err
+	}
+	if n < 1 || n > 32 {
+		return nil, fmt.Errorf("batch item count %d out of range", n)
+	}
+	for i := 0; i < n; i++ {
+		size := int(d.U32())
+		if d.Err != nil {
+			return nil, d.Err
+		}
+		if size <= 0 || size > MaxFrame {
+			return nil, fmt.Errorf("batch item %d size %d out of range", i, size)
+		}
+		raw := d.Raw(size)
+		if d.Err != nil {
+			return nil, d.Err
+		}
+		item, err := DecodeFxResp(raw)
+		if err != nil {
+			return nil, err
+		}
+		b.Items = append(b.Items, item)
+	}
+	if d.Err != nil {
+		return nil, d.Err
+	}
+	if d.Off != len(p) {
+		return nil, fmt.Errorf("batch response contains trailing bytes")
+	}
+	return b, nil
+}
 
 const (
 	// WatchInvalidate carries the names whose remote state changed.
@@ -124,6 +273,10 @@ const (
 	// handle's source when it opens, then asks that source about the same
 	// literal path.
 	FxStatfs = 30 // Path -> KStatfs
+	// FxHpath asks where an open handle currently points in the daemon's
+	// tree. The daemon resolves the descriptor now, so a rename after the
+	// original open changes the answer.
+	FxHpath = 31 // Handle -> KLink with the current absolute path
 )
 
 const (
@@ -564,6 +717,11 @@ type FxResp struct {
 	Lock *LockInfo
 	// Statfs carries the filesystem capacity fields for KStatfs.
 	Statfs Statfs
+	// Batched marks a local reply produced by a multi-item write batch. It is
+	// never part of the wire format; the view uses it to settle a short write
+	// at the bytes the daemon confirmed instead of sending a remainder that
+	// could overwrite a later intersecting batch item.
+	Batched bool
 	// Release, when set, returns Data's backing buffer to whoever owns it. The
 	// transport calls it once the frame carrying Data has been written; it is
 	// never part of the wire format and a reply the receiver keeps may leave it

@@ -26,6 +26,9 @@ type Server struct {
 	// sessions ties the connections of one rsbx session together. It is shared
 	// by every connection this server accepts.
 	sessions sessionTable
+	// batchBeforeItemHook is a test-only hook at the daemon's per-item batch
+	// execution boundary, after earlier items have completed.
+	batchBeforeItemHook func(index int, item *proto.FxReq)
 }
 
 func (s *Server) logf(format string, args ...any) {

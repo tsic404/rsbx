@@ -136,6 +136,20 @@ cache = "~/.rsbx/cache"
 # max_bytes = 67108864
 # max_age = "30s"
 #
+# Optional opt-in same-session small remote write batching (C-31). Off by
+# default: omit the table or leave targets empty. Entries are absolute
+# directory prefixes matched by whole path segments; globs, trailing slashes
+# and . or .. segments are rejected. Only already-open regular-file writes
+# inside these directories are admitted, in one 1ms collection window with at
+# most 32 items and 65536 bytes of write data per batch. It does not change
+# the [remote_cache] switch, defaults or target rules.
+# [remote_write_batch]
+# targets = ["/scratch/prepare"]
+#
 # Startup round-trip evidence is collected separately: set
 # RSBX_FUSE_OBSERVATION=<output.json> on the rsbx process to write per-phase
 # FUSE operation counts, latency and results when the mount closes.
+# Set RSBX_WRITE_OBSERVATION=<output.json> for the C-31 write-path report;
+# the parent directory must exist and the path must not already exist. An
+# invalid path or publish failure is reported on stderr and does not change a
+# write result or the session exit status.

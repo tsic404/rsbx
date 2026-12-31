@@ -37,6 +37,35 @@ func open(t *testing.T, s *Server, id uint32, path string, flags uint32, mode ui
 	return resp.Handle, resp
 }
 
+func TestFxHpath__TracksRenameAndRejectsDeletedHandle(t *testing.T) {
+	s, root := newServer(t)
+	a := filepath.Join(root, "path-a")
+	b := filepath.Join(root, "path-b")
+	if err := os.WriteFile(a, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, _ := open(t, s, 1, a, uint32(syscall.O_RDONLY), 0)
+	defer closeHandle(s, h)
+	got := s.Handle(&proto.FxReq{ID: 2, Op: proto.FxHpath, Handle: h})
+	if got.Kind != proto.KLink || string(got.Data) != a {
+		t.Fatalf("hpath before rename = kind %d path %q, want %q", got.Kind, got.Data, a)
+	}
+	if err := os.Rename(a, b); err != nil {
+		t.Fatal(err)
+	}
+	got = s.Handle(&proto.FxReq{ID: 3, Op: proto.FxHpath, Handle: h})
+	if got.Kind != proto.KLink || string(got.Data) != b {
+		t.Fatalf("hpath after rename = kind %d path %q, want %q", got.Kind, got.Data, b)
+	}
+	if err := os.Remove(b); err != nil {
+		t.Fatal(err)
+	}
+	got = s.Handle(&proto.FxReq{ID: 4, Op: proto.FxHpath, Handle: h})
+	if got.Kind != proto.KErr || got.Errno != uint32(syscall.ENOENT) {
+		t.Fatalf("hpath after unlink = kind %d errno %d, want ENOENT", got.Kind, got.Errno)
+	}
+}
+
 func closeHandle(s *Server, h uint64) *proto.FxResp {
 	return s.Handle(&proto.FxReq{Op: proto.FxClose, Handle: h})
 }

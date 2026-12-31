@@ -39,7 +39,16 @@ func (r *mappedRemote) Do(req *proto.FxReq) (*proto.FxResp, error) {
 	if request.Op == proto.FxRename || request.Op == proto.FxLink {
 		request.Arg = r.host(request.Arg)
 	}
-	return r.server.Handle(&request), nil
+	resp := r.server.Handle(&request)
+	if resp != nil && resp.DirPath != "" {
+		if rel, err := filepath.Rel(r.root, resp.DirPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			resp.DirPath = "/" + filepath.ToSlash(rel)
+			if rel == "." {
+				resp.DirPath = "/"
+			}
+		}
+	}
+	return resp, nil
 }
 
 func (r *mappedRemote) ReadFile(p string) ([]byte, proto.Attr, error) {

@@ -124,6 +124,7 @@ type contentCache struct {
 	entries  map[string]*contentEntry
 	bytes    int64
 	tick     uint64
+	gen      uint64
 	disabled bool
 	now      func() time.Time
 }
@@ -182,6 +183,10 @@ func (c *contentCache) put(p string, data []byte, attr proto.Attr) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(p, data, attr)
+}
+
+func (c *contentCache) putLocked(p string, data []byte, attr proto.Attr) {
 	if c.disabled {
 		return
 	}
@@ -213,6 +218,30 @@ func (c *contentCache) put(p string, data []byte, attr proto.Attr) {
 	c.bytes += int64(len(data))
 }
 
+// generation names the cache's current validity epoch. A refresh that began
+// before an invalidation compares its captured epoch on store, so it can never
+// republish a snapshot that was invalidated while the fetch was in flight.
+func (c *contentCache) generation() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
+func (c *contentCache) putIfCurrent(p string, data []byte, attr proto.Attr, gen uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen != gen {
+		return
+	}
+	c.putLocked(p, data, attr)
+}
+
 func (c *contentCache) removeLocked(p string, entry *contentEntry) {
 	delete(c.entries, p)
 	c.bytes -= int64(len(entry.data))
@@ -227,10 +256,77 @@ func (c *contentCache) invalidate(p string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	p = path.Clean(p)
 	if entry, ok := c.entries[p]; ok {
 		c.removeLocked(p, entry)
 	}
+}
+
+// invalidateIdentity drops every cached name that names the same file inode.
+// Hardlink aliases share content, so invalidating only the name used for a
+// write would let a prewarmed alias keep serving the old bytes.
+func (c *contentCache) invalidateIdentity(dev, ino uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gen++
+	if dev == 0 && ino == 0 {
+		return
+	}
+	for name, entry := range c.entries {
+		if entry.attr.Dev == dev && entry.attr.Ino == ino {
+			c.removeLocked(name, entry)
+		}
+	}
+}
+
+func (c *contentCache) hasIdentity(dev, ino uint64) bool {
+	if c == nil || (dev == 0 && ino == 0) {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, entry := range c.entries {
+		if entry.attr.Dev == dev && entry.attr.Ino == ino {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *contentCache) namesByIdentity(dev, ino uint64) []string {
+	if c == nil || (dev == 0 && ino == 0) {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var names []string
+	for name, entry := range c.entries {
+		if entry.attr.Dev == dev && entry.attr.Ino == ino {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func (c *contentCache) matchesAny(paths []string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.disabled {
+		return false
+	}
+	for _, p := range paths {
+		if c.matchesLocked(p) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *contentCache) invalidateTree(p string) {
@@ -239,6 +335,7 @@ func (c *contentCache) invalidateTree(p string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	p = path.Clean(p)
 	for name, entry := range c.entries {
 		if name == p || strings.HasPrefix(name, p+"/") {
@@ -253,6 +350,7 @@ func (c *contentCache) clear() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	c.entries = map[string]*contentEntry{}
 	c.bytes = 0
 }
@@ -266,6 +364,7 @@ func (c *contentCache) disable() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	c.disabled = true
 	c.entries = map[string]*contentEntry{}
 	c.bytes = 0
@@ -283,6 +382,7 @@ func (c *contentCache) reconcile(p string, attr proto.Attr) {
 	p = path.Clean(p)
 	entry, ok := c.entries[p]
 	if ok && !sameContentSnapshot(entry.attr, attr) {
+		c.gen++
 		c.removeLocked(p, entry)
 	}
 }
@@ -362,6 +462,10 @@ func (n *Node) openCachedRemote(p string, flags uint32) (*handle, uint32, syscal
 		// One file larger than the cache bypasses it and reads remotely.
 		return nil, 0, 0, false
 	}
+	// Capture both generations before the remote fetch: an invalidation while
+	// the bytes are in flight must be able to reject this refresh on return.
+	sent := n.state.beginRequest()
+	gen := n.state.content.generation()
 	data, fresh, err := n.lay.Remote.ReadFile(p)
 	if err != nil {
 		n.state.content.invalidate(p)
@@ -372,10 +476,9 @@ func (n *Node) openCachedRemote(p string, flags uint32) (*handle, uint32, syscal
 		return nil, 0, syscall.ESTALE, true
 	}
 	if int64(len(data)) <= capacity {
-		n.state.cacheStore(p, data, fresh)
+		n.state.content.putIfCurrent(p, data, fresh, gen)
 	}
-	newer := n.state.beginRequest()
-	n.state.retainResolve(p, backing{kind: sourceRemote, attr: fresh, readOnly: n.src.readOnly}, created, volatile, newer)
+	n.state.retainResolve(p, backing{kind: sourceRemote, attr: fresh, readOnly: n.src.readOnly}, created, volatile, sent)
 	return &handle{
 		path: p, lay: n.lay, state: n.state, base: fresh, readOnly: true,
 		readOnlyOpen: true, cachedBytes: data, cacheAttrs: true,

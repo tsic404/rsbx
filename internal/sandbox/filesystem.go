@@ -389,10 +389,18 @@ func runFilesystem(fd int) int {
 	}
 	plan.UseSession(spec.Session)
 	plan.Mount, plan.Cache = spec.Mount, spec.Cache
+	if obsPath := os.Getenv("RSBX_WRITE_OBSERVATION"); obsPath != "" {
+		plan.Remote.EnableWriteObservation(obsPath, spec.SessionID)
+	}
 	// Capture the connection once: nothing nils it in this process, but a
 	// stable reference keeps the cancellation goroutine and the deferred
 	// close from racing on a Plan field read.
 	remote := plan.Remote
+	publishObservation := func() {
+		if err := remote.PublishWriteObservation(); err != nil {
+			fmt.Fprintf(os.Stderr, "rsbx: session %s: write observation: %v\n", spec.SessionID, err)
+		}
+	}
 	// An outstanding RPC must be interruptible even during mount preparation.
 	go func() {
 		<-ctx.Done()
@@ -440,10 +448,12 @@ func runFilesystem(fd int) int {
 	_ = plan.Remote.Close()
 	if err := srv.Unmount(); err != nil {
 		fmt.Fprintf(os.Stderr, "rsbx: session %s: unmount %s: %v\n", spec.SessionID, spec.Mount, err)
+		publishObservation()
 		return 1
 	}
 	if err := plan.root.Close(); err != nil {
 		fmt.Fprintf(os.Stderr, "rsbx: session %s: close host descriptors: %v\n", spec.SessionID, err)
+		publishObservation()
 		return 1
 	}
 	// The mount is gone and the host tree is closed, so the worker can
@@ -451,8 +461,10 @@ func runFilesystem(fd int) int {
 	// This is idempotent with the controller's own cleanup.
 	if err := removeSessionResources(resources); err != nil {
 		fmt.Fprintf(os.Stderr, "rsbx: session %s: %v\n", spec.SessionID, err)
+		publishObservation()
 		return 1
 	}
+	publishObservation()
 	return 0
 }
 
