@@ -140,6 +140,18 @@ func statfsFile(f *os.File) (proto.Statfs, error) {
 	if err := unix.Fstatfs(int(f.Fd()), &st); err != nil {
 		return proto.Statfs{}, err
 	}
+	return statfsFromStatfs(st), nil
+}
+
+func statfsPath(filename string) (proto.Statfs, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(filename, &st); err != nil {
+		return proto.Statfs{}, err
+	}
+	return statfsFromStatfs(st), nil
+}
+
+func statfsFromStatfs(st unix.Statfs_t) proto.Statfs {
 	return proto.Statfs{
 		Bsize:   uint32(st.Bsize),
 		Frsize:  uint32(st.Frsize),
@@ -149,5 +161,5 @@ func statfsFile(f *os.File) (proto.Statfs, error) {
 		Files:   st.Files,
 		Ffree:   st.Ffree,
 		Namelen: uint32(st.Namelen),
-	}, nil
+	}
 }

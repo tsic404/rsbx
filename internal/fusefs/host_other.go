@@ -146,3 +146,5 @@ func fillHostTimes(a *proto.Attr, st *syscall.Stat_t) {
 }
 
 func statfsFile(*os.File) (proto.Statfs, error) { return proto.Statfs{}, syscall.ENOSYS }
+
+func statfsPath(string) (proto.Statfs, error) { return proto.Statfs{}, syscall.ENOSYS }
