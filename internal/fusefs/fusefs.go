@@ -52,6 +52,13 @@ type connectionLoss interface {
 	OnLost(func())
 }
 
+// connectionState is implemented by a Remote that can report whether its
+// daemon connection is currently live. The view checks it before answering a
+// capacity query from a retained result so a lost connection wins over a hit.
+type connectionState interface {
+	Connected() bool
+}
+
 // sessionForget is implemented by a Remote that can name the paths one of this
 // session's commands changed. The view drops exactly those results.
 type sessionForget interface {
@@ -154,6 +161,11 @@ type Node struct {
 // involved.
 const EntryRetention = time.Second
 
+// StatfsRetention is the C-29 window for a successful remote capacity result.
+// It is independent of the C-19 metadata window: local capacity is never
+// retained, and a remote hit is never extended.
+const StatfsRetention = time.Second
+
 var _ = (fs.NodeLookuper)((*Node)(nil))
 var _ = (fs.NodeReaddirer)((*Node)(nil))
 var _ = (fs.NodeGetattrer)((*Node)(nil))
@@ -183,7 +195,7 @@ func NewRoot(l *Layout) *Node {
 	layout := *l
 	state := newMountState(&layout)
 	if notifier, ok := layout.Remote.(connectionLoss); ok {
-		notifier.OnLost(state.invalidate)
+		notifier.OnLost(state.connectionLost)
 	}
 	if notifier, ok := layout.Remote.(sessionForget); ok {
 		notifier.OnForget(state.forgetNames)
@@ -464,9 +476,9 @@ func (n *Node) remoteStatfs(p string) (proto.Statfs, syscall.Errno) {
 
 // Statfs routes a capacity query to the source side that hosts this node.
 // The node keeps the source chosen when it was established, so a path later
-// covered by a different rule cannot redirect an open handle's query. Unlike
-// C-19 path attributes, capacity is never retained: each query goes back to
-// its source because the source filesystem can change at any time.
+// covered by a different rule cannot redirect an open handle's query. Only a
+// successful remote result is retained, for one second from its arrival; local
+// sources are queried every time, and a lost connection wins over a hit.
 func (n *Node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	p := n.currentPath()
 	remote := n.src.kind == sourceRemote || n.src.kind == sourceUnion
@@ -476,9 +488,41 @@ func (n *Node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 		remote = true
 	}
 	if remote {
+		if n.lay.Remote == nil {
+			if n.state != nil {
+				n.state.forgetStatfs(p, n.state.beginRequest())
+			}
+			return syscall.EIO
+		}
+		if n.state != nil {
+			checker, hasState := n.lay.Remote.(connectionState)
+			connected := !hasState || checker.Connected()
+			if connected {
+				if st, ok := n.state.retainedStatfs(p); ok {
+					if !hasState || checker.Connected() {
+						fillStatfsOut(out, st)
+						return 0
+					}
+					connected = false
+				}
+			}
+			if !connected {
+				n.state.connectionLost()
+			}
+		}
+		var sent freshness
+		if n.state != nil {
+			sent = n.state.beginRequest()
+		}
 		st, errno := n.remoteStatfs(p)
 		if errno != 0 {
+			if n.state != nil {
+				n.state.forgetStatfs(p, sent)
+			}
 			return errno
+		}
+		if n.state != nil {
+			n.state.retainStatfs(p, st, sent)
 		}
 		fillStatfsOut(out, st)
 		return 0

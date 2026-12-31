@@ -260,6 +260,9 @@ func TestFSDroppedConnection__FailedRequestNotRetriedNextRequestRedials(t *testi
 			return nil, errors.New("unexpected retry")
 		}
 	})
+	if !fs.Connected() {
+		t.Fatal("lazy filesystem reports disconnected before its first dial")
+	}
 	firstRead := make(chan error, 1)
 	go func() {
 		_, err := proto.ReadFrame(firstDaemon)
@@ -275,6 +278,9 @@ func TestFSDroppedConnection__FailedRequestNotRetriedNextRequestRedials(t *testi
 	}
 	if got := dials.Load(); got != 1 {
 		t.Fatalf("failed request retried: %d dials", got)
+	}
+	if fs.Connected() {
+		t.Fatal("filesystem reports connected after its connection was lost")
 	}
 	served := make(chan error, 1)
 	go func() {
@@ -300,5 +306,8 @@ func TestFSDroppedConnection__FailedRequestNotRetriedNextRequestRedials(t *testi
 	}
 	if got := dials.Load(); got != 2 {
 		t.Fatalf("dialed %d times, want two", got)
+	}
+	if !fs.Connected() {
+		t.Fatal("filesystem reports disconnected after redialing")
 	}
 }
