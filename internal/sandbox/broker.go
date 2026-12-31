@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"rsbx/internal/proto"
 	"rsbx/internal/rpc"
 )
 
@@ -142,7 +143,7 @@ func (b *broker) relay(client net.Conn) {
 	results := make(chan direction, 2)
 	copyStream := func(dst, src net.Conn, fromClient bool) {
 		result := direction{fromClient: fromClient}
-		buf := make([]byte, 32<<10)
+		buf := make([]byte, proto.StreamChunkSize)
 		for {
 			n, rerr := src.Read(buf)
 			if n > 0 {

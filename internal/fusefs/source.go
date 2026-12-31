@@ -96,16 +96,17 @@ type route struct {
 // Descriptor roots make sandbox path strings unambiguous and prevent a link
 // inside a configuration tree from redirecting a host operation outside it.
 type mountState struct {
-	mu          sync.Mutex
-	closed      bool
-	objects     map[*hostObject]struct{}
-	protected   map[[2]uint64]bool
-	trees       []*localTree
-	assets      map[string]*asset
-	directories map[string]bool
-	synthetic   map[string]uint32
-	links       map[string]string
-	resolvers   map[string]bool
+	mu           sync.RWMutex
+	closed       bool
+	objects      map[*hostObject]struct{}
+	protected    map[[2]uint64]bool
+	trees        []*localTree
+	treeByPrefix map[string]*localTree
+	assets       map[string]*asset
+	directories  map[string]bool
+	synthetic    map[string]uint32
+	links        map[string]string
+	resolvers    map[string]bool
 	// activeResolvers are the implicit resolver files that the current rules
 	// adjudicate to this machine. They exist as view entries and structural
 	// ancestors, even when the client file is currently missing.
@@ -126,7 +127,12 @@ type mountState struct {
 	// positive lists every configured local tree rule with its component
 	// depth. Excluded roots stay here: their depth still decides deeper names,
 	// and their read-only declaration still covers a re-included path.
-	positive []positiveRule
+	positive         []positiveRule
+	positiveByPrefix map[string][]positiveRule
+	// excludeByPath and excludeGlobs index s.exclude by exact path and glob so
+	// routing does not rescan every rule for every path component.
+	excludeByPath map[string]bool
+	excludeGlobs  []string
 	// globRoots is the set of prefixes the configuration produced by glob
 	// expansion. It is the only source of "this root follows its name": a
 	// prefix a literal entry names keeps its pinned inode even when a pattern
@@ -254,6 +260,7 @@ func newMountState(l *Layout) *mountState {
 		ex.Path = path.Clean(ex.Path)
 		s.exclude = append(s.exclude, ex)
 	}
+	s.indexExclusions()
 	if len(l.GlobRoots) != 0 {
 		s.globRoots = make(map[string]bool, len(l.GlobRoots))
 		for _, root := range l.GlobRoots {
@@ -337,6 +344,7 @@ func newMountState(l *Layout) *mountState {
 		}
 		sort.Slice(s.trees, func(i, j int) bool { return len(s.trees[i].prefix) > len(s.trees[j].prefix) })
 	}
+	s.indexRouting()
 	for _, filename := range resolverList {
 		if local, _ := s.localDecision(filename); local {
 			s.activeResolvers[filename] = true
@@ -410,6 +418,40 @@ func (s *mountState) setError(err error) {
 	}
 }
 
+func (s *mountState) indexExclusions() {
+	s.excludeByPath = make(map[string]bool, len(s.exclude))
+	for _, rule := range s.exclude {
+		if rule.Glob {
+			s.excludeGlobs = append(s.excludeGlobs, rule.Path)
+		} else {
+			s.excludeByPath[rule.Path] = true
+		}
+	}
+}
+
+func (s *mountState) indexRouting() {
+	if len(s.trees) != 0 {
+		s.treeByPrefix = make(map[string]*localTree, len(s.trees))
+		for _, tree := range s.trees {
+			s.treeByPrefix[tree.prefix] = tree
+		}
+	}
+	s.positiveByPrefix = make(map[string][]positiveRule, len(s.positive))
+	for _, rule := range s.positive {
+		s.positiveByPrefix[rule.prefix] = append(s.positiveByPrefix[rule.prefix], rule)
+	}
+}
+
+func (s *mountState) indexTreeLocked(tree *localTree) {
+	if s.treeByPrefix == nil {
+		s.treeByPrefix = make(map[string]*localTree, len(s.trees)+1)
+		for _, existing := range s.trees {
+			s.treeByPrefix[existing.prefix] = existing
+		}
+	}
+	s.treeByPrefix[tree.prefix] = tree
+}
+
 func (s *mountState) addAncestors(filename string) {
 	for directory := path.Dir(filename); ; directory = path.Dir(directory) {
 		s.directories[directory] = true
@@ -420,8 +462,12 @@ func (s *mountState) addAncestors(filename string) {
 }
 
 func (s *mountState) hasTree(prefix string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.treeByPrefix != nil {
+		_, exists := s.treeByPrefix[prefix]
+		return exists
+	}
 	for i := range s.trees {
 		if s.trees[i].prefix == prefix {
 			return true
@@ -431,8 +477,12 @@ func (s *mountState) hasTree(prefix string) bool {
 }
 
 func (s *mountState) treeFor(prefix string) (*localTree, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.treeByPrefix != nil {
+		tree, exists := s.treeByPrefix[prefix]
+		return tree, exists
+	}
 	for i := range s.trees {
 		if s.trees[i].prefix == prefix {
 			return s.trees[i], true
@@ -471,6 +521,7 @@ func (s *mountState) discardReservedTreeLocked(tree *localTree, prefix string) t
 			continue
 		}
 		s.trees = append(s.trees[:i], s.trees[i+1:]...)
+		delete(s.treeByPrefix, tree.prefix)
 		if tree.fd != nil {
 			s.retired = append(s.retired, tree.fd)
 		}
@@ -634,6 +685,7 @@ func (s *mountState) installTree(prefix, anchor, anchorResolved string, readOnly
 		}
 	}
 	s.trees = append(s.trees, tree)
+	s.indexTreeLocked(tree)
 	delete(s.ignored, prefix)
 	s.addAncestors(prefix)
 	sort.Slice(s.trees, func(i, j int) bool { return len(s.trees[i].prefix) > len(s.trees[j].prefix) })
@@ -839,16 +891,13 @@ func (s *mountState) exclusionDepth(p string) (int, bool) {
 	}
 	candidate := path.Clean(p)
 	for {
-		for i := range s.exclude {
-			rule := &s.exclude[i]
-			if rule.Glob {
-				if hit, err := path.Match(rule.Path, candidate); err != nil || !hit {
-					continue
-				}
-			} else if candidate != rule.Path {
-				continue
-			}
+		if s.excludeByPath[candidate] {
 			return pathDepth(candidate), true
+		}
+		for _, glob := range s.excludeGlobs {
+			if hit, err := path.Match(glob, candidate); err == nil && hit {
+				return pathDepth(candidate), true
+			}
 		}
 		if candidate == "/" {
 			return 0, false
@@ -862,38 +911,12 @@ func (s *mountState) exclusionDepth(p string) (int, bool) {
 // rather than installed trees, so an excluded root still competes by depth and
 // its read-only declaration still covers a deeper re-included path.
 func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
-	for _, tree := range s.trees {
-		if s.ignored[tree.prefix] {
-			continue
-		}
-		if !coversPath(tree.prefix, p) {
-			continue
-		}
-		d := pathDepth(tree.prefix)
-		if !ok || d > depth {
-			depth, readOnly, ok = d, tree.readOnly, true
-		} else if d == depth {
-			readOnly = readOnly || tree.readOnly
-		}
-	}
-	for i := range s.positive {
-		rule := &s.positive[i]
-		if !rule.exact && s.ignored[rule.prefix] {
-			continue
-		}
-		if rule.exact {
-			if p != rule.prefix {
-				continue
-			}
-		} else if !coversPath(rule.prefix, p) {
-			continue
-		}
-		if !ok || rule.depth > depth {
-			depth, readOnly, ok = rule.depth, rule.readOnly, true
-			continue
-		}
-		if rule.depth == depth {
-			readOnly = readOnly || rule.readOnly
+	depth, readOnly, ok = s.coveringTree(p)
+	if pd, pr, pok := s.coveringPositive(p); pok {
+		if !ok || pd > depth {
+			depth, readOnly, ok = pd, pr, true
+		} else if pd == depth {
+			readOnly = readOnly || pr
 		}
 	}
 	if prefix, _, _, ro, dynOK := s.dynamicTreeFor(p); dynOK && !s.ignored[prefix] {
@@ -907,27 +930,84 @@ func (s *mountState) positiveFor(p string) (depth int, readOnly, ok bool) {
 	return depth, readOnly, ok
 }
 
+func (s *mountState) coveringTree(p string) (depth int, readOnly, ok bool) {
+	if s.treeByPrefix == nil {
+		for _, tree := range s.trees {
+			if s.ignored[tree.prefix] || !coversPath(tree.prefix, p) {
+				continue
+			}
+			d := pathDepth(tree.prefix)
+			if !ok || d > depth {
+				depth, readOnly, ok = d, tree.readOnly, true
+			} else if d == depth {
+				readOnly = readOnly || tree.readOnly
+			}
+		}
+		return depth, readOnly, ok
+	}
+	candidate := p
+	for {
+		if tree, exists := s.treeByPrefix[candidate]; exists && !s.ignored[candidate] {
+			return pathDepth(candidate), tree.readOnly, true
+		}
+		if candidate == "/" || candidate == "." || candidate == "" {
+			return 0, false, false
+		}
+		candidate = path.Dir(candidate)
+	}
+}
+
+func (s *mountState) coveringPositive(p string) (depth int, readOnly, ok bool) {
+	candidate := p
+	for {
+		for _, rule := range s.positiveByPrefix[candidate] {
+			if rule.exact {
+				if p != rule.prefix {
+					continue
+				}
+			} else if s.ignored[rule.prefix] {
+				continue
+			}
+			if !ok || rule.depth > depth {
+				depth, readOnly, ok = rule.depth, rule.readOnly, true
+			} else if rule.depth == depth {
+				readOnly = readOnly || rule.readOnly
+			}
+		}
+		if ok {
+			return depth, readOnly, true
+		}
+		if candidate == "/" || candidate == "." || candidate == "" {
+			return 0, false, false
+		}
+		candidate = path.Dir(candidate)
+	}
+}
+
 // anyReadOnly reports whether any configured read-only local rule covers p,
 // including rules that lost to an exclusion: a path a deeper rule brings back
 // to this machine stays read-only when a read-only declaration covers it.
 func (s *mountState) anyReadOnly(p string) bool {
-	for i := range s.positive {
-		rule := &s.positive[i]
-		if !rule.readOnly {
-			continue
-		}
-		if !rule.exact && s.ignored[rule.prefix] {
-			continue
-		}
-		if rule.exact {
-			if p == rule.prefix {
+	candidate := p
+	for {
+		for _, rule := range s.positiveByPrefix[candidate] {
+			if !rule.readOnly {
+				continue
+			}
+			if rule.exact {
+				if p == rule.prefix {
+					return true
+				}
+				continue
+			}
+			if !s.ignored[rule.prefix] && coversPath(rule.prefix, p) {
 				return true
 			}
-			continue
 		}
-		if coversPath(rule.prefix, p) {
-			return true
+		if candidate == "/" || candidate == "." || candidate == "" {
+			break
 		}
+		candidate = path.Dir(candidate)
 	}
 	for _, pat := range s.dynamic {
 		if !pat.ReadOnly {
@@ -1148,8 +1228,8 @@ func (s *mountState) compileChildren() {
 }
 
 func (s *mountState) route(filename string) route {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if asset, exists := s.assets[filename]; exists {
 		return route{kind: sourceHost, asset: asset, readOnly: true}
 	}
@@ -1163,11 +1243,9 @@ func (s *mountState) route(filename string) route {
 	// name back to the daemon, while a deeper positive rule restores it.
 	local, readOnly := s.localDecision(filename)
 	if local {
-		for _, tree := range s.trees {
-			if filename == tree.prefix || strings.HasPrefix(filename, tree.prefix+"/") || tree.prefix == "/" {
-				relative := strings.TrimPrefix(strings.TrimPrefix(filename, tree.prefix), "/")
-				return route{kind: sourceHost, tree: tree, relative: path.Join(tree.relative, relative), readOnly: readOnly}
-			}
+		if tree, exists := s.coveringTreeLocked(filename); exists {
+			relative := strings.TrimPrefix(strings.TrimPrefix(filename, tree.prefix), "/")
+			return route{kind: sourceHost, tree: tree, relative: path.Join(tree.relative, relative), readOnly: readOnly}
 		}
 	}
 	if target, exists := s.links[filename]; exists {
@@ -1182,6 +1260,30 @@ func (s *mountState) route(filename string) route {
 		}
 	}
 	return route{kind: sourceRemote}
+}
+
+func (s *mountState) coveringTreeLocked(filename string) (*localTree, bool) {
+	if s.treeByPrefix != nil {
+		for candidate := filename; ; {
+			if tree, exists := s.treeByPrefix[candidate]; exists {
+				return tree, true
+			}
+			if candidate == "/" || candidate == "." || candidate == "" {
+				break
+			}
+			candidate = path.Dir(candidate)
+		}
+		if tree, exists := s.treeByPrefix["/"]; exists {
+			return tree, true
+		}
+		return nil, false
+	}
+	for _, tree := range s.trees {
+		if filename == tree.prefix || strings.HasPrefix(filename, tree.prefix+"/") || tree.prefix == "/" {
+			return tree, true
+		}
+	}
+	return nil, false
 }
 
 // overlayView is what a directory listing takes from this view rather than from
@@ -1203,10 +1305,10 @@ type overlayView struct {
 }
 
 func (s *mountState) overlayView(p string, candidates []proto.DirEntry) overlayView {
-	s.mu.Lock()
+	s.mu.RLock()
 	declared := append([]proto.DirEntry(nil), s.children[p]...)
 	hasGlob := len(s.dynamic) != 0
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if len(declared) == 0 && !hasGlob {
 		// Nothing this view declares below p and no glob can claim a name
 		// there, so the daemon's listing is the whole answer and the caller can
@@ -1332,8 +1434,8 @@ func (s *mountState) overlayView(p string, candidates []proto.DirEntry) overlayV
 }
 
 func (s *mountState) isDirectory(p string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.directories[p]
 }
 
