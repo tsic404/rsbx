@@ -345,12 +345,30 @@ func MaybeRunFilesystem() bool {
 			fmt.Fprintln(os.Stderr, "rsbx: invalid filesystem spec descriptor")
 			os.Exit(127)
 		}
-		os.Exit(runFilesystem(fd))
+		os.Exit(runFilesystem(fd, mountRootFilesystem))
 	}
 	return false
 }
 
-func runFilesystem(fd int) int {
+// mountedFilesystem is the mounted view whose teardown the worker owns. The
+// seam lets tests drive the shutdown sequence without a kernel mount, which is
+// unavailable in the unit CI job.
+type mountedFilesystem struct {
+	unmount   func() error
+	closeRoot func() error
+}
+
+type filesystemMounter func(*Plan, *fusefs.Layout) (mountedFilesystem, error)
+
+func mountRootFilesystem(plan *Plan, layout *fusefs.Layout) (mountedFilesystem, error) {
+	srv, err := plan.mountRoot(layout)
+	if err != nil {
+		return mountedFilesystem{}, err
+	}
+	return mountedFilesystem{unmount: srv.Unmount, closeRoot: plan.root.Close}, nil
+}
+
+func runFilesystem(fd int, mount filesystemMounter) int {
 	input := os.NewFile(uintptr(fd), "filesystem-spec")
 	ready := os.NewFile(4, "filesystem-ready")
 	lease := os.NewFile(5, "filesystem-lease")
@@ -423,7 +441,7 @@ func runFilesystem(fd int) int {
 		}
 	}
 	layout.DisableDynamicRefresh = spec.DisableDynamicRefresh
-	srv, err := plan.mountRoot(layout)
+	mounted, err := mount(plan, layout)
 	if err != nil {
 		// No server is available to unmount. Only release the session's
 		// directories when kernel state proves this exact path is not
@@ -446,12 +464,12 @@ func runFilesystem(fd int) int {
 	// Closing RPC first releases handlers waiting on the daemon. Unmount may
 	// wait for those handlers, so reversing these two steps can deadlock.
 	_ = plan.Remote.Close()
-	if err := srv.Unmount(); err != nil {
+	if err := mounted.unmount(); err != nil {
 		fmt.Fprintf(os.Stderr, "rsbx: session %s: unmount %s: %v\n", spec.SessionID, spec.Mount, err)
 		publishObservation()
 		return 1
 	}
-	if err := plan.root.Close(); err != nil {
+	if err := mounted.closeRoot(); err != nil {
 		fmt.Fprintf(os.Stderr, "rsbx: session %s: close host descriptors: %v\n", spec.SessionID, err)
 		publishObservation()
 		return 1
