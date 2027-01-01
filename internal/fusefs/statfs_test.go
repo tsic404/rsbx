@@ -5,6 +5,7 @@ package fusefs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -185,6 +186,101 @@ func assertStatfsOut(t *testing.T, out *fuse.StatfsOut, want proto.Statfs, path 
 	}
 }
 
+func validateStatfsAgainstHost(got, host proto.Statfs) error {
+	if got.Bsize != host.Bsize || got.Frsize != host.Frsize || got.Blocks != host.Blocks ||
+		got.Files != host.Files || got.Namelen != host.Namelen {
+		return fmt.Errorf("geometry = %+v, host %+v", got, host)
+	}
+	if got.Bavail > got.Bfree || got.Bfree > got.Blocks || got.Ffree > got.Files {
+		return fmt.Errorf("free counters out of range: %+v", got)
+	}
+	// When both snapshots have unreserved free blocks, allocations and releases
+	// move Bfree and Bavail together, so their difference (reserved blocks) must
+	// stay exact even while the live values drift between samples.
+	if host.Bavail > 0 && got.Bavail > 0 {
+		gotReserved := got.Bfree - got.Bavail
+		hostReserved := host.Bfree - host.Bavail
+		if gotReserved != hostReserved {
+			return fmt.Errorf("Bfree-Bavail = %d, host %d", gotReserved, hostReserved)
+		}
+	}
+	for _, counter := range []struct {
+		name      string
+		got, host uint64
+		total     uint64
+	}{
+		{"Bfree", got.Bfree, host.Bfree, got.Blocks},
+		{"Bavail", got.Bavail, host.Bavail, got.Blocks},
+		{"Ffree", got.Ffree, host.Ffree, got.Files},
+	} {
+		slack := counter.total / 1000
+		if slack < 64 {
+			slack = 64
+		}
+		var diff uint64
+		if counter.got > counter.host {
+			diff = counter.got - counter.host
+		} else {
+			diff = counter.host - counter.got
+		}
+		if diff > slack {
+			return fmt.Errorf("%s = %d, host %d differs by %d (allowed %d)", counter.name, counter.got, counter.host, diff, slack)
+		}
+	}
+	return nil
+}
+
+func TestValidateStatfsAgainstHost__AllowsDriftAndRejectsCopiedBavail(t *testing.T) {
+	host := proto.Statfs{
+		Bsize: 4096, Frsize: 4096, Blocks: 37815964,
+		Bfree: 21894957, Bavail: 21890861,
+		Files: 1048576, Ffree: 990601, Namelen: 255,
+	}
+	drifted := host
+	drifted.Bfree -= 4096
+	drifted.Bavail -= 4096
+	drifted.Ffree--
+	if err := validateStatfsAgainstHost(drifted, host); err != nil {
+		t.Fatalf("sampling drift rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*proto.Statfs)
+	}{
+		{"Bfree copied into Bavail", func(got *proto.Statfs) { got.Bavail = got.Bfree }},
+		{"Bavail copied into Bfree", func(got *proto.Statfs) { got.Bfree = got.Bavail }},
+		{"Files copied into Ffree", func(got *proto.Statfs) { got.Ffree = got.Files }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := host
+			tc.mutate(&got)
+			if err := validateStatfsAgainstHost(got, host); err == nil {
+				t.Fatalf("%+v accepted against host %+v", got, host)
+			}
+		})
+	}
+}
+
+// assertStatfsMatchesLiveHost compares a local-path response with a live host
+// snapshot. Geometry is fixed between the two samples; free counters can move
+// whenever another process allocates or releases a block or inode.
+func assertStatfsMatchesLiveHost(t *testing.T, out *fuse.StatfsOut, host proto.Statfs, path string) {
+	t.Helper()
+	got := proto.Statfs{
+		Bsize:   out.Bsize,
+		Frsize:  out.Frsize,
+		Blocks:  out.Blocks,
+		Bfree:   out.Bfree,
+		Bavail:  out.Bavail,
+		Files:   out.Files,
+		Ffree:   out.Ffree,
+		Namelen: out.NameLen,
+	}
+	if err := validateStatfsAgainstHost(got, host); err != nil {
+		t.Fatalf("statfs %s: %v", path, err)
+	}
+}
+
 func TestStatfs__LocalPathReportsLocalFilesystem(t *testing.T) {
 	localDir := filepath.Join(t.TempDir(), "local")
 	mustHostDir(t, localDir)
@@ -211,7 +307,7 @@ func TestStatfs__LocalPathReportsLocalFilesystem(t *testing.T) {
 		if errno := node.Statfs(context.Background(), &out); errno != 0 {
 			t.Fatalf("statfs %s: %v", p, errno)
 		}
-		assertStatfsOut(t, &out, hostStatfs(t, p), p)
+		assertStatfsMatchesLiveHost(t, &out, hostStatfs(t, p), p)
 	}
 	if got := fake.queryCount(); got != 0 {
 		t.Fatalf("local capacity queries sent %d daemon requests, want 0", got)
@@ -325,7 +421,7 @@ func TestStatfs__MixedAndRemoteExceptionDirectoriesUseDaemonCapacity(t *testing.
 	if errno := plainNode.Statfs(context.Background(), &plainOut); errno != 0 {
 		t.Fatalf("statfs %s: %v", plain, errno)
 	}
-	assertStatfsOut(t, &plainOut, hostStatfs(t, plain), plain)
+	assertStatfsMatchesLiveHost(t, &plainOut, hostStatfs(t, plain), plain)
 	if got := fake.queryCount(); got != 3 {
 		t.Fatalf("plain local directory sent a daemon capacity query: count=%d", got)
 	}
@@ -664,7 +760,7 @@ func TestStatfs__ResolverPathReportsLocalFilesystem(t *testing.T) {
 	if errno := node.Statfs(context.Background(), &out); errno != 0 {
 		t.Fatalf("statfs resolver path: %v", errno)
 	}
-	assertStatfsOut(t, &out, hostStatfs(t, hosts), hosts)
+	assertStatfsMatchesLiveHost(t, &out, hostStatfs(t, hosts), hosts)
 	if got := fake.queryCount(); got != 0 {
 		t.Fatalf("resolver capacity queries = %d, want 0", got)
 	}

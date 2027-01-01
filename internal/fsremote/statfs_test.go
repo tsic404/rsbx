@@ -3,6 +3,7 @@
 package fsremote
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -12,6 +13,81 @@ import (
 
 	"rsbx/internal/proto"
 )
+
+func validateStatfsAgainstHost(got, host proto.Statfs) error {
+	if got.Bsize != host.Bsize || got.Frsize != host.Frsize || got.Blocks != host.Blocks ||
+		got.Files != host.Files || got.Namelen != host.Namelen {
+		return fmt.Errorf("geometry = %+v, host %+v", got, host)
+	}
+	if got.Bavail > got.Bfree || got.Bfree > got.Blocks || got.Ffree > got.Files {
+		return fmt.Errorf("free counters out of range: %+v", got)
+	}
+	// When both snapshots have unreserved free blocks, allocations and releases
+	// move Bfree and Bavail together, so their difference (reserved blocks) must
+	// stay exact even when the live counter values have drifted.
+	if host.Bavail > 0 && got.Bavail > 0 {
+		gotReserved := got.Bfree - got.Bavail
+		hostReserved := host.Bfree - host.Bavail
+		if gotReserved != hostReserved {
+			return fmt.Errorf("Bfree-Bavail = %d, host %d", gotReserved, hostReserved)
+		}
+	}
+	for _, counter := range []struct {
+		name      string
+		got, host uint64
+		total     uint64
+	}{
+		{"Bfree", got.Bfree, host.Bfree, got.Blocks},
+		{"Bavail", got.Bavail, host.Bavail, got.Blocks},
+		{"Ffree", got.Ffree, host.Ffree, got.Files},
+	} {
+		slack := counter.total / 1000
+		if slack < 64 {
+			slack = 64
+		}
+		var diff uint64
+		if counter.got > counter.host {
+			diff = counter.got - counter.host
+		} else {
+			diff = counter.host - counter.got
+		}
+		if diff > slack {
+			return fmt.Errorf("%s = %d, host %d differs by %d (allowed %d)", counter.name, counter.got, counter.host, diff, slack)
+		}
+	}
+	return nil
+}
+
+func TestValidateStatfsAgainstHost__AllowsDriftAndRejectsCopiedBavail(t *testing.T) {
+	host := proto.Statfs{
+		Bsize: 4096, Frsize: 4096, Blocks: 37815964,
+		Bfree: 21894957, Bavail: 21890861,
+		Files: 1048576, Ffree: 990601, Namelen: 255,
+	}
+	drifted := host
+	drifted.Bfree -= 4096
+	drifted.Bavail -= 4096
+	drifted.Ffree--
+	if err := validateStatfsAgainstHost(drifted, host); err != nil {
+		t.Fatalf("sampling drift rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*proto.Statfs)
+	}{
+		{"Bfree copied into Bavail", func(got *proto.Statfs) { got.Bavail = got.Bfree }},
+		{"Bavail copied into Bfree", func(got *proto.Statfs) { got.Bfree = got.Bavail }},
+		{"Files copied into Ffree", func(got *proto.Statfs) { got.Ffree = got.Files }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := host
+			tc.mutate(&got)
+			if err := validateStatfsAgainstHost(got, host); err == nil {
+				t.Fatalf("%+v accepted against host %+v", got, host)
+			}
+		})
+	}
+}
 
 func TestFxStatfs__ReportsHostFilesystemAndDistinctErrors(t *testing.T) {
 	s, root := newServer(t)
@@ -34,8 +110,11 @@ func TestFxStatfs__ReportsHostFilesystemAndDistinctErrors(t *testing.T) {
 		Ffree:   st.Ffree,
 		Namelen: uint32(st.Namelen),
 	}
-	if resp.Statfs != want {
-		t.Fatalf("statfs fields = %+v, want %+v", resp.Statfs, want)
+	// The server and this test sample the live host filesystem at different
+	// instants: geometry is fixed, while free counters move whenever another
+	// process allocates or releases a block or inode.
+	if err := validateStatfsAgainstHost(resp.Statfs, want); err != nil {
+		t.Fatalf("statfs %s: %v", path, err)
 	}
 
 	missing := s.Handle(&proto.FxReq{ID: 2, Op: proto.FxStatfs, Path: filepath.Join(root, "missing")})
