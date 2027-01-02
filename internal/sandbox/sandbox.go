@@ -196,6 +196,11 @@ func Prepare(cfg *config.Config, exeDir string) (*Plan, error) {
 	if err := cfg.RemoteWriteBatch.Validate(); err != nil {
 		return nil, err
 	}
+	// C-6 literal declarations: an existing non-directory finally claimed by
+	// this machine is a configuration conflict, not a tree to follow.
+	if err := validateLiteralRoots(cfg, local, machine, excludes); err != nil {
+		return nil, err
+	}
 	localPolicy := mergePaths(local, machine)
 	if cfg.Local.LocalizeResolver {
 		localPolicy = localPolicy.WithResolvers(paths.DefaultResolverPaths())

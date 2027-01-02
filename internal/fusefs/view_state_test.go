@@ -141,8 +141,8 @@ func TestPinResolvedAnchor__ReturnsExistingPrefixAndTail(t *testing.T) {
 	}
 }
 
-// openLocalTree pins the nearest existing ancestor of a missing root, keeps a
-// configured file's parent, and reports a component that is not a directory.
+// openLocalTree pins the nearest existing ancestor of a missing root and
+// reports a literal root that is not a real directory as a type conflict.
 func TestOpenLocalTree__PinsNearestExistingAncestor(t *testing.T) {
 	base := t.TempDir()
 	missing := openLocalTree(filepath.Join(base, "missing", "deep"), false)
@@ -156,13 +156,9 @@ func TestOpenLocalTree__PinsNearestExistingAncestor(t *testing.T) {
 
 	file := covWriteHost(t, base, "file", []byte("x"), 0o600)
 	asFile := openLocalTree(file, false)
-	if asFile.err != nil || asFile.fd == nil {
-		t.Fatalf("file root tree = %+v", asFile)
+	if asFile.err == nil {
+		t.Fatal("a literal root naming a regular file was accepted")
 	}
-	if asFile.relative != "file" {
-		t.Fatalf("file root relative = %q, want file", asFile.relative)
-	}
-	asFile.fd.Close()
 
 	underFile := openLocalTree(filepath.Join(file, "child"), false)
 	if underFile.err == nil {

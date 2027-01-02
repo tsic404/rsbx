@@ -37,6 +37,8 @@ func TestRsbxMainHelper(t *testing.T) {
 		os.Args = []string{"rsbx", "-rsbx-launch-fd"}
 	case "filesystem-bad-descriptor":
 		os.Args = []string{"rsbx", "-rsbx-filesystem-fd", "2"}
+	case "check":
+		os.Args = []string{"rsbx", "check", "--config", os.Getenv("RSBX_TEST_CHECK_CONFIG")}
 	default:
 		t.Fatalf("unknown helper mode %q", mode)
 	}

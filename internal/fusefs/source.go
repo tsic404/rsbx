@@ -438,7 +438,13 @@ func newMountState(l *Layout) *mountState {
 	}
 	for directory := range l.HostDirs {
 		if path.IsAbs(directory) {
-			s.directories[path.Clean(directory)] = true
+			clean := path.Clean(directory)
+			if s.exactRoots[clean] && !s.hasLocalDescendant(clean) && !s.hasExclusionBelow(clean) && !s.hasResolverBelow(clean) {
+				if depth, matched := s.exclusionDepth(clean); matched && depth >= pathDepth(clean) {
+					continue
+				}
+			}
+			s.directories[clean] = true
 		}
 	}
 	for _, directory := range l.Synthetic {
@@ -531,6 +537,15 @@ func (s *mountState) hasTree(prefix string) bool {
 	}
 	for i := range s.trees {
 		if s.trees[i].prefix == prefix {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *mountState) hasLocalDescendant(prefix string) bool {
+	for _, tree := range s.trees {
+		if strings.HasPrefix(tree.prefix, prefix+"/") {
 			return true
 		}
 	}
@@ -2265,32 +2280,36 @@ func (s *mountState) close() error {
 // without falling back to the daemon or following a later symlink.
 func openLocalTree(prefix string, readOnly bool) *localTree {
 	tree := &localTree{prefix: prefix, readOnly: readOnly}
-	candidate := prefix
+	if !path.IsAbs(prefix) {
+		tree.err = fmt.Errorf("local tree %q is not absolute", prefix)
+		return tree
+	}
+	cleaned := path.Clean(prefix)
+	candidate := cleaned
 	for {
-		fi, err := os.Stat(candidate)
-		if err == nil && fi.IsDir() {
-			tree.fd, tree.err = openHostDirectory(candidate)
-			return tree
-		}
-		if err == nil && candidate == prefix {
-			real, err := filepath.EvalSymlinks(prefix)
-			if err != nil {
-				tree.err = err
-				return tree
+		dir, err := pinHostDirectoryPath(candidate)
+		if err == nil {
+			tree.fd = dir
+			if candidate != cleaned {
+				tree.relative = strings.TrimPrefix(strings.TrimPrefix(cleaned, candidate), "/")
 			}
-			tree.fd, tree.err = openHostDirectory(filepath.Dir(real))
-			tree.relative = filepath.Base(real)
 			return tree
 		}
-		if err != nil && !os.IsNotExist(err) {
+		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+			// C-6: an existing literal entry that is not a real directory is a
+			// type conflict. It fails allocation instead of following the link,
+			// ignoring the entry, or serving the daemon's same-named tree.
+			tree.err = fmt.Errorf("local tree %q is not a directory", prefix)
+			return tree
+		}
+		if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, os.ErrNotExist) {
 			tree.err = err
 			return tree
 		}
 		if candidate == "/" {
-			tree.err = syscall.ENOTDIR
+			tree.err = err
 			return tree
 		}
-		tree.relative = path.Join(path.Base(candidate), tree.relative)
 		candidate = path.Dir(candidate)
 	}
 }
@@ -2417,6 +2436,44 @@ func pinHostDirectoryPath(filename string) (*os.File, error) {
 		dir = next
 	}
 	return dir, nil
+}
+
+// isLiteralRoot reports whether p is the root of a literal local declaration.
+// Only literal roots follow C-6 root semantics; a glob-selected root keeps its
+// dynamic rule.
+func (s *mountState) isLiteralRoot(p string, r route) bool {
+	return r.kind == sourceHost && r.tree != nil && s.exactRoots[p] && r.relative == r.tree.relative
+}
+
+// openRootParent opens the host directory holding the name of a root
+// declaration, walking from / without following symlinks.
+func openRootParent(p string) (*os.File, string, error) {
+	parent, err := pinHostDirectoryPath(path.Dir(p))
+	if err != nil {
+		return nil, "", err
+	}
+	return parent, path.Base(p), nil
+}
+
+// convertRootToName replaces a pinned literal root tree whose name was removed
+// or moved with a name-based tree rooted at its parent. The declaration still
+// owns the path: lookups see ENOENT while the name is missing, and an explicit
+// mkdir recreates the root on this machine.
+func (s *mountState) convertRootToName(p string, old *localTree, parent *os.File) {
+	replacement := &localTree{prefix: p, fd: parent, relative: path.Base(p), readOnly: old.readOnly}
+	s.mu.Lock()
+	for i, tree := range s.trees {
+		if tree == old {
+			s.trees[i] = replacement
+			break
+		}
+	}
+	s.indexTreeLocked(replacement)
+	if old.fd != nil {
+		s.retired = append(s.retired, old.fd)
+	}
+	s.compileChildren()
+	s.mu.Unlock()
 }
 
 func (t *localTree) parent(relative string) (*os.File, string, error) {
