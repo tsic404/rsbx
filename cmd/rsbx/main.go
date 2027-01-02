@@ -9,8 +9,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -55,8 +57,53 @@ func main() {
 	if sandbox.MaybeRunFilesystem() || sandbox.MaybeRunLauncher() {
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "check" {
+		os.Exit(runCheck(os.Args[2:]))
+	}
 	installGoroutineDump()
 	os.Exit(runCLI())
+}
+
+// runCheck implements the read-only C-30 preflight. The JSON document is the
+// only output; the exit status reports whether errors is empty.
+func runCheck(args []string) int {
+	return runCheckTo(args, os.Stdout, os.Stderr)
+}
+
+func runCheckTo(args []string, stdout, stderr io.Writer) int {
+	set := flag.NewFlagSet("check", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	cfgPath := set.String("config", "", "configuration file (default ~/.rsbx/config.toml)")
+	if err := set.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if set.NArg() > 0 {
+		fmt.Fprintf(stderr, "rsbx: check: unexpected argument %q\n", set.Arg(0))
+		return 2
+	}
+	path := *cfgPath
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			fmt.Fprintf(stderr, "rsbx: %v\n", err)
+			return 1
+		}
+		path = filepath.Join(home, ".rsbx", "config.toml")
+	}
+	res := sandbox.Check(path)
+	out, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		fmt.Fprintf(stderr, "rsbx: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, string(out))
+	if len(res.Errors) > 0 {
+		return 1
+	}
+	return 0
 }
 
 // runCLI owns a session until cleanup has completed. Returning, rather than

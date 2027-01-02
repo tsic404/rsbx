@@ -1956,13 +1956,29 @@ func (n *Node) Rmdir(ctx context.Context, name string) (errno syscall.Errno) {
 		if errno := n.boundaryErrno(p, r); errno != 0 {
 			return errno
 		}
-		parent, child, err := r.tree.parent(r.relative)
-		if err != nil {
-			return errnoFromErr(err)
-		}
-		defer parent.Close()
-		if err := unix.Unlinkat(int(parent.Fd()), child, unix.AT_REMOVEDIR); err != nil {
-			return errnoFromErr(err)
+		if r.relative == "" && n.state.exactRoots[p] {
+			// A pinned literal root is named by its parent: unlinkat(fd, ".",
+			// AT_REMOVEDIR) would answer EINVAL instead of the required
+			// ENOTEMPTY or success. After removal the declaration stays local and
+			// resolves by name so a later mkdir recreates the root here.
+			parent, base, err := openRootParent(p)
+			if err != nil {
+				return errnoFromErr(err)
+			}
+			if err := unix.Unlinkat(int(parent.Fd()), base, unix.AT_REMOVEDIR); err != nil {
+				parent.Close()
+				return errnoFromErr(err)
+			}
+			n.state.convertRootToName(p, r.tree, parent)
+		} else {
+			parent, child, err := r.tree.parent(r.relative)
+			if err != nil {
+				return errnoFromErr(err)
+			}
+			defer parent.Close()
+			if err := unix.Unlinkat(int(parent.Fd()), child, unix.AT_REMOVEDIR); err != nil {
+				return errnoFromErr(err)
+			}
 		}
 	case sourceRemote:
 		if errno := n.metaErr(&proto.FxReq{Op: proto.FxRmdir, Path: p}); errno != 0 {
@@ -2099,6 +2115,9 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		return errno
 	}
 	oldRoute, newRoute := n.state.route(from), n.state.route(to)
+	if from != to && n.state.isLiteralRoot(from, oldRoute) {
+		return n.renameLiteralRoot(from, to, oldRoute, newRoute, flags)
+	}
 	if oldRoute.kind != newRoute.kind || oldRoute.kind != sourceRemote && oldRoute.tree != newRoute.tree {
 		return syscall.EXDEV
 	}
@@ -2141,6 +2160,80 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	n.state.forgetPath(to)
 	n.repoint(moved(name, from, to))
 	return 0
+}
+
+// renameLiteralRoot moves one literal local declaration root to another literal
+// declaration path. Cross-source, cross-backing or undeclared targets are
+// EXDEV; a structural ancestor holding an ownership boundary is EROFS before
+// the native rename is attempted; otherwise the host rename result stands and
+// both declarations keep answering for their own names.
+func (n *Node) renameLiteralRoot(from, to string, oldRoute, newRoute route, flags uint32) syscall.Errno {
+	if newRoute.kind != sourceHost || newRoute.tree == nil || !n.state.exactRoots[to] {
+		return syscall.EXDEV
+	}
+	if flags != 0 {
+		return syscall.EINVAL
+	}
+	if oldRoute.readOnly || newRoute.readOnly {
+		return syscall.EROFS
+	}
+	oldParent, oldBase, err := openRootParent(from)
+	if err != nil {
+		return errnoFromErr(err)
+	}
+	defer func() {
+		if oldParent != nil {
+			oldParent.Close()
+		}
+	}()
+	newParent, newBase, err := openRootParent(to)
+	if err != nil {
+		return errnoFromErr(err)
+	}
+	defer func() {
+		if newParent != nil {
+			newParent.Close()
+		}
+	}()
+	oldDev, err := fileDevice(oldParent)
+	if err != nil {
+		return errnoFromErr(err)
+	}
+	newDev, err := fileDevice(newParent)
+	if err != nil {
+		return errnoFromErr(err)
+	}
+	if oldDev != newDev {
+		return syscall.EXDEV
+	}
+	if n.boundaryErrno(from, oldRoute) != 0 || n.state.hasExclusionBelow(to) || n.state.hasResolverBelow(to) {
+		return syscall.EROFS
+	}
+	if err := unix.Renameat(int(oldParent.Fd()), oldBase, int(newParent.Fd()), newBase); err != nil {
+		return errnoFromErr(err)
+	}
+	if oldRoute.tree.relative == "" {
+		n.state.convertRootToName(from, oldRoute.tree, oldParent)
+		oldParent = nil
+	}
+	if newRoute.tree != oldRoute.tree && newRoute.tree.relative == "" {
+		n.state.convertRootToName(to, newRoute.tree, newParent)
+		newParent = nil
+	}
+	n.state.forgetTree(from)
+	n.state.forgetTree(to)
+	n.state.forgetPath(from)
+	n.state.forgetPath(to)
+	n.repoint(moved(path.Base(from), from, to))
+	return 0
+}
+
+func fileDevice(f *os.File) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return 0, err
+	}
+	return uint64(st.Dev), nil
 }
 
 // boundaryErrno rejects removing or renaming a local directory whose
