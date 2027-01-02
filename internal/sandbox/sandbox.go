@@ -469,14 +469,25 @@ func (p *Plan) Layout() *fusefs.Layout {
 }
 
 func remoteCachePolicy(rc config.RemoteCache) *fusefs.RemoteCachePolicy {
-	if len(rc.Targets) == 0 {
+	if !hasCacheTargets(rc.Targets) && !hasCacheTargets(rc.MetadataTargets) {
 		return nil
 	}
 	return &fusefs.RemoteCachePolicy{
-		Targets:  append([]string(nil), rc.Targets...),
-		MaxBytes: rc.MaxBytes,
-		MaxAge:   rc.MaxAge,
+		Targets:         append([]string(nil), rc.Targets...),
+		MetadataTargets: append([]string(nil), rc.MetadataTargets...),
+		MaxBytes:        rc.MaxBytes,
+		MaxAge:          rc.MaxAge,
+		MetadataMaxAge:  rc.MetadataMaxAge,
 	}
+}
+
+func hasCacheTargets(targets []string) bool {
+	for _, target := range targets {
+		if strings.TrimSpace(target) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func excludeLayoutPatterns(excl *paths.Exclusions) []fusefs.ExcludePattern {

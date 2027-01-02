@@ -429,11 +429,14 @@ need a real terminal, so they have no in-repo harness.
   the descriptor that was opened, with no page cache in between, so a file
   replaced on the daemon is read new once the metadata window has passed, and
   an already-open handle keeps the inode it opened. The one explicit exception
-  is the default-off `[remote_cache]` setting: for its configured targets and
-  byte capacity it keeps remote file content in that session only, bounded by
-  a required `max_age`, invalidated by a daemon watcher (falling back to
-  direct remote reads on watcher failure or disconnect), and writes still go
-  through the daemon before returning success. A name the daemon reports
+  is the default-off `[remote_cache]` setting: for its configured content
+  targets and shared byte capacity it keeps remote file content in that
+  session only, bounded by a required `max_age`; `metadata_targets` with a
+  required `metadata_max_age` (both greater than 1s) retain matching positive
+  path lookups, attributes and directory listings in the same budget. Both
+  kinds are invalidated by a daemon watcher (falling back to direct reads and
+  the one-second metadata window on watcher failure or disconnect), and writes
+  still go through the daemon before returning success. A name the daemon reports
   as absent is not remembered. A name the sandbox established itself — a
   create, `mkdir`, `unlink`, `rmdir`, `rename`, `link` or `symlink` it carried
   out on the caller's behalf — is not retained, so those deletions and renames

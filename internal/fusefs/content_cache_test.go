@@ -36,6 +36,7 @@ type contentCacheRemote struct {
 	onForget     []func([]string)
 	blockRead    chan struct{}
 	readEntered  chan struct{}
+	reply        func(*proto.FxReq, *proto.FxResp)
 }
 
 func (r *contentCacheRemote) Do(req *proto.FxReq) (*proto.FxResp, error) {
@@ -54,7 +55,16 @@ func (r *contentCacheRemote) Do(req *proto.FxReq) (*proto.FxResp, error) {
 	if failWrites && (req.Op == proto.FxPwrite || req.Op == proto.FxFtruncate) {
 		return nil, errors.New("remote write failed")
 	}
-	return r.mappedRemote.Do(req)
+	resp, err := r.mappedRemote.Do(req)
+	if err == nil && resp != nil {
+		r.mu.Lock()
+		reply := r.reply
+		r.mu.Unlock()
+		if reply != nil {
+			reply(req, resp)
+		}
+	}
+	return resp, err
 }
 
 func (r *contentCacheRemote) ReadFile(p string) ([]byte, proto.Attr, error) {
