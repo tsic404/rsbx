@@ -201,8 +201,13 @@ func NewRoot(l *Layout) *Node {
 		notifier.OnForget(state.forgetNames)
 	}
 	if watcher, ok := layout.Remote.(sessionWatch); ok {
-		if layout.RemoteCache != nil && len(layout.RemoteCache.Targets) > 0 {
-			watcher.SetWatchTargets(layout.RemoteCache.Targets)
+		if layout.RemoteCache != nil {
+			var targets []string
+			targets = append(targets, layout.RemoteCache.Targets...)
+			targets = append(targets, layout.RemoteCache.MetadataTargets...)
+			if len(targets) > 0 {
+				watcher.SetWatchTargets(targets)
+			}
 		}
 		watcher.OnWatch(state.watchInvalidated)
 		watcher.OnWatchFailure(state.watchBroken)
@@ -683,6 +688,7 @@ func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 			return errno
 		}
 		if !sameIdentity(n.src.attr, attr) {
+			n.state.forgetMetaPath(p)
 			return syscall.ESTALE
 		}
 		// The reply just obtained is the one worth keeping: retaining n.src
@@ -779,6 +785,11 @@ type handle struct {
 	// cacheAttrs marks a handle whose metadata comes from the cached snapshot
 	// rather than a remote descriptor.
 	cacheAttrs bool
+	// openedCreated and openedVolatile carry the daemon's provenance for the
+	// attributes the open returned, so a metadata target can tell a fresh
+	// remote snapshot from one this session may have just changed.
+	openedCreated  bool
+	openedVolatile bool
 }
 
 func (b *backing) hostWritable() bool {
@@ -829,6 +840,7 @@ func (n *Node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 			h = &handle{phantom: true, base: n.src.attr, readOnly: true}
 		} else if (n.src.kind == sourceRemote || n.src.attr.Ino != 0) && !sameIdentity(n.src.attr, h.base) {
 			h.Release(ctx)
+			n.state.forgetMetaPath(p)
 			return nil, 0, syscall.ESTALE
 		}
 	}
@@ -1209,13 +1221,24 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fh fs.FileHandle, openFl
 	}
 	// Defer truncation until the opened descriptor's identity agrees with the
 	// inode Lookup returned. A racing pathname replacement is never corrupted.
+	metaOpen := !writes && n.state != nil && n.state.metaTarget(p)
+	var sent freshness
+	if metaOpen {
+		sent = n.state.beginRequest()
+	}
 	h, _, errno := n.openRemote(p, flags&^uint32(os.O_TRUNC)|uint32(syscall.O_NOFOLLOW), 0)
 	if errno != 0 {
 		return nil, 0, errno
 	}
 	if !sameIdentity(n.src.attr, h.base) {
 		h.Release(ctx)
+		n.state.forgetMetaPath(p)
 		return nil, 0, syscall.ESTALE
+	}
+	if metaOpen {
+		fresh := n.src
+		fresh.attr = h.base
+		n.state.syncOpenMeta(p, fresh, h.openedCreated, h.openedVolatile, sent)
 	}
 	if flags&uint32(os.O_TRUNC) != 0 {
 		// The length travels in Offset, the field the daemon truncates to.
@@ -1611,6 +1634,7 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 		}
 		defer h.Release(ctx)
 		if !sameIdentity(n.src.attr, h.base) {
+			n.state.forgetMetaPath(n.currentPath())
 			return syscall.ESTALE
 		}
 	}
@@ -1764,12 +1788,14 @@ func (n *Node) openRemote(p string, flags uint32, mode uint32) (*handle, uint64,
 		return nil, 0, syscall.EIO
 	}
 	h := &handle{
-		rhandle:      resp.Handle,
-		path:         p,
-		lay:          n.lay,
-		appendOnly:   flags&uint32(syscall.O_APPEND) != 0,
-		readOnlyOpen: flags&writeFlags == 0,
-		base:         resp.Attr,
+		rhandle:        resp.Handle,
+		path:           p,
+		lay:            n.lay,
+		appendOnly:     flags&uint32(syscall.O_APPEND) != 0,
+		readOnlyOpen:   flags&writeFlags == 0,
+		base:           resp.Attr,
+		openedCreated:  resp.Created,
+		openedVolatile: resp.Volatile,
 	}
 	return h, remoteIno(resp.Attr, p), 0
 }

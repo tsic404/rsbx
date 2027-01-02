@@ -215,6 +215,9 @@ type retainedResult struct {
 	// names later.
 	parent    dirID
 	prefilled bool
+	// meta marks an entry whose window and byte budget follow C-30 metadata
+	// targets instead of the default C-19 one-second window.
+	meta bool
 }
 
 // dirID is a directory's inode identity. Listings are keyed by it rather than
@@ -231,6 +234,46 @@ type retainedListing struct {
 	// at is the name the directory had when the listing was taken, so a change
 	// to that name can drop the listing.
 	at string
+	// meta marks a listing admitted to the metadata cache budget.
+	meta bool
+}
+
+func metaResolveSize(p string) int64 {
+	return int64(len(path.Clean(p)))
+}
+
+func metaListingSize(at string, ents []proto.DirEntry) int64 {
+	size := int64(len(at))
+	for _, entry := range ents {
+		size += int64(len(entry.Name))
+	}
+	return size
+}
+
+// dropResolvedLocked removes one retained answer and releases its metadata
+// budget share. Callers must hold cacheMu.
+func (s *mountState) dropResolvedLocked(p string) {
+	held, ok := s.resolved[p]
+	if !ok {
+		return
+	}
+	if held.meta {
+		s.content.releaseMeta(metaPathKey(p))
+	}
+	delete(s.resolved, p)
+}
+
+// dropListingLocked removes one retained listing and releases its metadata
+// budget share. Callers must hold cacheMu.
+func (s *mountState) dropListingLocked(id dirID) {
+	held, ok := s.listings[id]
+	if !ok {
+		return
+	}
+	if held.meta {
+		s.content.releaseMeta(metaListingKey(id))
+	}
+	delete(s.listings, id)
 }
 
 type statfsRetention struct {
@@ -554,7 +597,7 @@ func (s *mountState) dropPrefixCache(prefix string) {
 	defer s.cacheMu.Unlock()
 	for name := range s.resolved {
 		if name == prefix || strings.HasPrefix(name, prefix+"/") {
-			delete(s.resolved, name)
+			s.dropResolvedLocked(name)
 		}
 	}
 	for name := range s.dirIDs {
@@ -564,7 +607,7 @@ func (s *mountState) dropPrefixCache(prefix string) {
 	}
 	for id, held := range s.listings {
 		if held.at == prefix || strings.HasPrefix(held.at, prefix+"/") {
-			delete(s.listings, id)
+			s.dropListingLocked(id)
 		}
 	}
 }
@@ -1503,13 +1546,24 @@ func (s *mountState) retainedResolve(p string) (backing, bool) {
 	if !ok {
 		return backing{}, false
 	}
-	if !time.Now().Before(held.until) {
-		delete(s.resolved, p)
+	now := time.Now()
+	if held.meta {
+		now = s.content.clockNow()
+	}
+	if !now.Before(held.until) {
+		s.dropResolvedLocked(p)
+		return backing{}, false
+	}
+	// Metadata kept beyond the default window must still hold budget and have
+	// been admitted by the current session state; eviction or watcher failure
+	// sends the next query back to the remote.
+	if held.meta && !s.content.touchMeta(metaPathKey(p), now) {
+		s.dropResolvedLocked(p)
 		return backing{}, false
 	}
 	if held.prefilled {
 		if cur, known := s.dirIDs[path.Dir(p)]; !known || cur.id != held.parent {
-			delete(s.resolved, p)
+			s.dropResolvedLocked(p)
 			return backing{}, false
 		}
 	}
@@ -1534,7 +1588,11 @@ func (s *mountState) retainResolve(p string, src backing, created, volatile bool
 	// before publishing the new attributes, so the following named read cannot
 	// pair new attributes with old bytes.
 	s.content.reconcile(p, src.attr)
+	meta := s.metaTarget(p)
 	now := time.Now()
+	if meta {
+		now = s.content.clockNow()
+	}
 	s.cacheMu.Lock()
 	if sent.epoch != s.epoch {
 		s.cacheMu.Unlock()
@@ -1544,22 +1602,35 @@ func (s *mountState) retainResolve(p string, src backing, created, volatile bool
 		s.cacheMu.Unlock()
 		return
 	}
-	if created || volatile {
-		delete(s.resolved, p)
-		s.cacheMu.Unlock()
-		return
-	}
 	if cur, ok := s.resolved[p]; ok && cur.seq > sent.seq {
 		// A reply to an earlier request must not replace what a later one has
 		// already established.
 		s.cacheMu.Unlock()
 		return
 	}
-	s.resolved[p] = retainedResult{src: src, until: now.Add(EntryRetention), seq: sent.seq}
+	if created || volatile {
+		s.dropResolvedLocked(p)
+		s.cacheMu.Unlock()
+		return
+	}
+	if meta {
+		until := now.Add(s.content.metaMaxAgeDur())
+		if !s.content.admitMeta(metaPathKey(p), metaResolveSize(p), until) {
+			s.dropResolvedLocked(p)
+			s.cacheMu.Unlock()
+			return
+		}
+		s.resolved[p] = retainedResult{src: src, until: until, seq: sent.seq, meta: true}
+	} else {
+		if cur, ok := s.resolved[p]; ok && cur.meta {
+			s.content.releaseMeta(metaPathKey(p))
+		}
+		s.resolved[p] = retainedResult{src: src, until: now.Add(EntryRetention), seq: sent.seq}
+	}
 	if kind(src.attr.Mode) == proto.SIFDIR && src.attr.Ino != 0 {
 		s.confirmDirLocked(p, dirID{dev: src.attr.Dev, ino: src.attr.Ino}, sent.seq)
 	}
-	s.pruneLocked(now)
+	s.pruneLocked(time.Now())
 	s.cacheMu.Unlock()
 }
 
@@ -1568,6 +1639,27 @@ func (s *mountState) statfsNow() time.Time {
 		return s.now()
 	}
 	return time.Now()
+}
+
+// syncOpenMeta republishes the attributes a named open just observed so a
+// later stat cannot pair the newly read content with the older snapshot. A
+// created or volatile reply is never retained, and an open that observed the
+// retained snapshot itself leaves the window alone, so ordinary opens never
+// extend metadata_max_age.
+func (s *mountState) syncOpenMeta(p string, src backing, created, volatile bool, sent freshness) {
+	if !s.metaTarget(p) {
+		return
+	}
+	if !created && !volatile {
+		s.cacheMu.Lock()
+		held, ok := s.resolved[p]
+		keep := ok && held.meta && sameMetaSnapshot(held.src.attr, src.attr)
+		s.cacheMu.Unlock()
+		if keep {
+			return
+		}
+	}
+	s.retainResolve(p, src, created, volatile, sent)
 }
 
 // retainedStatfs answers a remote capacity query from a result that arrived
@@ -1622,7 +1714,7 @@ func (s *mountState) forgetStatfs(p string, sent freshness) {
 
 func (s *mountState) forgetResolve(p string) {
 	s.cacheMu.Lock()
-	delete(s.resolved, p)
+	s.dropResolvedLocked(p)
 	s.cacheMu.Unlock()
 }
 
@@ -1631,11 +1723,24 @@ func (s *mountState) forgetResolve(p string) {
 // query must show the change rather than a result obtained before it.
 func (s *mountState) forgetPath(p string) {
 	s.cacheMu.Lock()
-	delete(s.resolved, p)
+	s.dropResolvedLocked(p)
 	s.forgetListingLocked(path.Dir(p))
 	s.markStaleLocked()
 	s.cacheMu.Unlock()
 	s.content.invalidate(p)
+}
+
+// forgetMetaPath invalidates a metadata-cache entry after a remote open or read
+// observed an identity that disagrees with it (C-19). A default one-second
+// retained answer keeps its own window, as the default C-19 rule prescribes.
+func (s *mountState) forgetMetaPath(p string) {
+	s.cacheMu.Lock()
+	if held, ok := s.resolved[p]; ok && held.meta {
+		s.dropResolvedLocked(p)
+		s.forgetListingLocked(path.Dir(p))
+		s.markStaleLocked()
+	}
+	s.cacheMu.Unlock()
 }
 
 // forgetIdentity drops every retained name and listing that belongs to the
@@ -1660,13 +1765,13 @@ func (s *mountState) forgetIdentity(dev, ino uint64, knownPath string) {
 		names[knownPath] = true
 	}
 	for name := range names {
-		delete(s.resolved, name)
+		s.dropResolvedLocked(name)
 		s.forgetListingLocked(path.Dir(name))
 	}
 	for id, held := range s.listings {
 		for _, entry := range held.ents {
 			if entry.Attr.Dev == dev && entry.Attr.Ino == ino {
-				delete(s.listings, id)
+				s.dropListingLocked(id)
 				s.forgetListingLocked(held.at)
 				break
 			}
@@ -1681,7 +1786,7 @@ func (s *mountState) forgetIdentity(dev, ino uint64, knownPath string) {
 // only an existing cached alias of the same inode makes the broader identity
 // invalidation necessary; otherwise the original path rule stands alone.
 func (s *mountState) forgetWriteIdentity(dev, ino uint64, knownPath string) {
-	if knownPath != "" && s.cacheTarget(knownPath) {
+	if knownPath != "" && s.retainedTarget(knownPath) {
 		s.forgetIdentity(dev, ino, knownPath)
 		return
 	}
@@ -1691,7 +1796,7 @@ func (s *mountState) forgetWriteIdentity(dev, ino uint64, knownPath string) {
 	affected := map[string]bool{}
 	if s.content != nil {
 		for _, name := range s.content.namesByIdentity(dev, ino) {
-			if s.cacheTarget(name) {
+			if s.retainedTarget(name) {
 				affected[name] = true
 			}
 		}
@@ -1705,7 +1810,7 @@ func (s *mountState) forgetWriteIdentity(dev, ino uint64, knownPath string) {
 	}
 	s.cacheMu.Unlock()
 	for _, name := range resolvedNames {
-		if s.cacheTarget(name) {
+		if s.retainedTarget(name) {
 			affected[name] = true
 		}
 	}
@@ -1715,16 +1820,16 @@ func (s *mountState) forgetWriteIdentity(dev, ino uint64, knownPath string) {
 	s.content.invalidateIdentity(dev, ino)
 	s.cacheMu.Lock()
 	for name := range affected {
-		delete(s.resolved, name)
+		s.dropResolvedLocked(name)
 		s.forgetListingLocked(path.Dir(name))
 	}
 	for id, held := range s.listings {
-		if !s.cacheTarget(held.at) {
+		if !s.retainedTarget(held.at) {
 			continue
 		}
 		for _, entry := range held.ents {
 			if entry.Attr.Dev == dev && entry.Attr.Ino == ino {
-				delete(s.listings, id)
+				s.dropListingLocked(id)
 				break
 			}
 		}
@@ -1739,12 +1844,12 @@ func (s *mountState) forgetTree(p string) {
 	s.cacheMu.Lock()
 	for name := range s.resolved {
 		if name == p || strings.HasPrefix(name, p+"/") {
-			delete(s.resolved, name)
+			s.dropResolvedLocked(name)
 		}
 	}
 	for id, held := range s.listings {
 		if held.at == p || strings.HasPrefix(held.at, p+"/") {
-			delete(s.listings, id)
+			s.dropListingLocked(id)
 		}
 	}
 	s.markStaleLocked()
@@ -1773,8 +1878,16 @@ func (s *mountState) retainedListing(id dirID) ([]proto.DirEntry, bool) {
 	if !ok {
 		return nil, false
 	}
-	if !time.Now().Before(held.until) {
-		delete(s.listings, id)
+	now := time.Now()
+	if held.meta {
+		now = s.content.clockNow()
+	}
+	if !now.Before(held.until) {
+		s.dropListingLocked(id)
+		return nil, false
+	}
+	if held.meta && !s.content.touchMeta(metaListingKey(id), now) {
+		s.dropListingLocked(id)
 		return nil, false
 	}
 	return held.ents, true
@@ -1794,14 +1907,24 @@ func (s *mountState) retainedListing(id dirID) ([]proto.DirEntry, bool) {
 // produced while a session command ran is not stored at all: that command may
 // change any of the children next.
 func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, volatile bool, sent freshness) {
-	until := time.Now().Add(EntryRetention)
+	listingMeta := at != "" && s.metaTarget(at)
+	now := time.Now()
+	if listingMeta {
+		now = s.content.clockNow()
+	}
+	until := now.Add(EntryRetention)
+	if listingMeta {
+		until = now.Add(s.content.metaMaxAgeDur())
+	}
 	// The caller hands over the slice it decoded, and the view stores that
 	// slice rather than a second copy: nothing writes to a listing after it is
 	// received, and an overlay merge builds its own slice instead.
 	kept := ents
 	type candidate struct {
-		name string
-		src  backing
+		name  string
+		src   backing
+		meta  bool
+		until time.Time
 	}
 	var candidates []candidate
 	if at != "" {
@@ -1838,7 +1961,15 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 				// which also detaches any mount the launcher placed below it.
 				attr = r.attr
 			}
-			candidates = append(candidates, candidate{name: child, src: backing{kind: r.kind, attr: attr, readOnly: r.readOnly}})
+			childMeta := listingMeta || s.metaTarget(child)
+			childUntil := until
+			if childMeta && !listingMeta {
+				childUntil = s.content.clockNow().Add(s.content.metaMaxAgeDur())
+			}
+			candidates = append(candidates, candidate{
+				name: child, src: backing{kind: r.kind, attr: attr, readOnly: r.readOnly},
+				meta: childMeta, until: childUntil,
+			})
 		}
 	}
 	s.cacheMu.Lock()
@@ -1853,7 +1984,7 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 		return
 	}
 	if volatile {
-		delete(s.listings, id)
+		s.dropListingLocked(id)
 		if at != "" {
 			s.forgetListingLocked(at)
 		}
@@ -1867,16 +1998,35 @@ func (s *mountState) retainListing(id dirID, at string, ents []proto.DirEntry, v
 		// A listing is a fresh remote attribute set too: if it disagrees with a
 		// cached content snapshot, the cached bytes are from another version.
 		s.content.reconcile(entry.name, entry.src.attr)
+		if entry.meta {
+			if !s.content.admitMeta(metaPathKey(entry.name), metaResolveSize(entry.name), entry.until) {
+				continue
+			}
+		} else if cur, exists := s.resolved[entry.name]; exists && cur.meta {
+			s.content.releaseMeta(metaPathKey(entry.name))
+		}
 		s.resolved[entry.name] = retainedResult{
 			src:       entry.src,
-			until:     until,
+			until:     entry.until,
 			seq:       sent.seq,
 			parent:    id,
 			prefilled: true,
+			meta:      entry.meta,
 		}
 	}
 	if cur, ok := s.listings[id]; !ok || cur.seq <= sent.seq {
-		s.listings[id] = retainedListing{ents: kept, until: until, seq: sent.seq, at: at}
+		if listingMeta {
+			if s.content.admitMeta(metaListingKey(id), metaListingSize(at, kept), until) {
+				s.listings[id] = retainedListing{ents: kept, until: until, seq: sent.seq, at: at, meta: true}
+			} else {
+				s.dropListingLocked(id)
+			}
+		} else {
+			if ok && cur.meta {
+				s.dropListingLocked(id)
+			}
+			s.listings[id] = retainedListing{ents: kept, until: until, seq: sent.seq, at: at}
+		}
 	}
 	if at != "" {
 		s.confirmDirLocked(at, id, sent.seq)
@@ -1891,14 +2041,14 @@ func (s *mountState) pruneLocked(now time.Time) {
 	if len(s.resolved) > 4096 {
 		for p, held := range s.resolved {
 			if !now.Before(held.until) {
-				delete(s.resolved, p)
+				s.dropResolvedLocked(p)
 			}
 		}
 	}
 	if len(s.listings) > 512 {
 		for p, held := range s.listings {
 			if !now.Before(held.until) {
-				delete(s.listings, p)
+				s.dropListingLocked(p)
 			}
 		}
 	}
@@ -1921,7 +2071,7 @@ func (s *mountState) forgetListingLocked(dir string) {
 	}
 	for id, held := range s.listings {
 		if held.at == dir {
-			delete(s.listings, id)
+			s.dropListingLocked(id)
 		}
 	}
 }
@@ -1966,18 +2116,18 @@ func (s *mountState) watchInvalidated(names []string) {
 	s.cacheMu.Lock()
 	for _, p := range names {
 		p = path.Clean(p)
-		delete(s.resolved, p)
+		s.dropResolvedLocked(p)
 		delete(s.dirIDs, p)
 		s.forgetListingLocked(p)
 		s.forgetListingLocked(path.Dir(p))
 		for held := range s.resolved {
 			if strings.HasPrefix(held, p+"/") {
-				delete(s.resolved, held)
+				s.dropResolvedLocked(held)
 			}
 		}
 		for id, held := range s.listings {
 			if strings.HasPrefix(held.at, p+"/") {
-				delete(s.listings, id)
+				s.dropListingLocked(id)
 			}
 		}
 	}
@@ -2016,13 +2166,13 @@ func (s *mountState) forgetNames(names []string) {
 	}
 	s.cacheMu.Lock()
 	for _, p := range names {
-		delete(s.resolved, p)
+		s.dropResolvedLocked(p)
 		delete(s.dirIDs, p)
 		s.forgetListingLocked(p)
 		s.forgetListingLocked(path.Dir(p))
 		for held := range s.resolved {
 			if strings.HasPrefix(held, p+"/") {
-				delete(s.resolved, held)
+				s.dropResolvedLocked(held)
 			}
 		}
 	}

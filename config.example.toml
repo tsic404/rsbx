@@ -128,13 +128,17 @@ cache = "~/.rsbx/cache"
 # Mount/PID/IPC/UTS isolation and execution restrictions remain mandatory.
 # unshare_user = false
 
-# Optional per-session remote content cache (ADR-010 option D, C-30). Off by
-# default. Targets are absolute remote paths or patterns matched by whole path
-# segments; max_age is required with targets and must be greater than 1s.
+# Optional per-session remote cache (ADR-010 option D and ADR-012, C-30). Off
+# by default. Targets and metadata_targets are absolute remote paths or patterns
+# matched by whole path segments. max_age is required with content targets,
+# metadata_max_age with metadata targets; each must be greater than 1s. Both
+# kinds share max_bytes.
 # [remote_cache]
 # targets = ["/root/skills", "/tasks/*/home/skills"]
+# metadata_targets = ["/data/cachetest"]
 # max_bytes = 67108864
 # max_age = "30s"
+# metadata_max_age = "30s"
 #
 # Optional opt-in same-session small remote write batching (C-31). Off by
 # default: omit the table or leave targets empty. Entries are absolute

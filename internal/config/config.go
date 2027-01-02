@@ -21,8 +21,8 @@ type Config struct {
 	Local Local `json:"local"`
 	// Sandbox controls the local view.
 	Sandbox Sandbox `json:"sandbox"`
-	// RemoteCache configures the optional per-session remote content cache.
-	// An empty Targets list keeps it off.
+	// RemoteCache configures the optional per-session remote content and
+	// metadata cache. An empty targets list keeps each kind off.
 	RemoteCache RemoteCache `json:"remote_cache"`
 	// RemoteWriteBatch configures opt-in same-session write batching (C-31).
 	// An empty Targets list keeps it off.
@@ -67,13 +67,16 @@ func (c RemoteWriteBatch) Validate() error {
 	return nil
 }
 
-// RemoteCache is the explicit remote content cache configuration (C-30).
-// Targets are absolute remote paths or segment-matched glob patterns.
-// MaxAge is required when targets are set and has no default.
+// RemoteCache is the explicit remote cache configuration (C-30): content
+// targets with MaxAge and metadata targets with MetadataMaxAge share one byte
+// budget. Targets are absolute remote paths or segment-matched glob patterns.
+// Each TTL is required when its own targets are set and has no default.
 type RemoteCache struct {
-	Targets  []string      `json:"targets"`
-	MaxBytes int64         `json:"max_bytes"`
-	MaxAge   time.Duration `json:"max_age"`
+	Targets         []string      `json:"targets"`
+	MetadataTargets []string      `json:"metadata_targets"`
+	MaxBytes        int64         `json:"max_bytes"`
+	MaxAge          time.Duration `json:"max_age"`
+	MetadataMaxAge  time.Duration `json:"metadata_max_age"`
 }
 
 // Validate rejects malformed cache settings before a session can start.
@@ -84,37 +87,61 @@ func (c RemoteCache) Validate() error {
 	if c.MaxAge < 0 || (c.MaxAge > 0 && c.MaxAge <= time.Second) {
 		return fmt.Errorf("remote_cache.max_age must be a finite duration greater than 1s: %s", c.MaxAge)
 	}
-	targets := 0
-	for i, raw := range c.Targets {
-		target := strings.TrimSpace(raw)
-		if target == "" {
-			continue
-		}
-		targets++
-		if !strings.HasPrefix(target, "/") {
-			return fmt.Errorf("remote_cache.targets[%d] %q is not absolute", i, raw)
-		}
-		for _, seg := range strings.Split(target, "/") {
-			if seg == ".." {
-				return fmt.Errorf("remote_cache.targets[%d] %q must not contain ..", i, raw)
-			}
-		}
-		if strings.ContainsAny(target, "*?[") {
-			if _, err := path.Match(target, ""); err != nil {
-				return fmt.Errorf("remote_cache.targets[%d] %q is not a valid pattern: %w", i, raw, err)
-			}
-		}
+	if c.MetadataMaxAge < 0 || (c.MetadataMaxAge > 0 && c.MetadataMaxAge <= time.Second) {
+		return fmt.Errorf("remote_cache.metadata_max_age must be a finite duration greater than 1s: %s", c.MetadataMaxAge)
 	}
-	if targets == 0 {
+	targets, err := validateCacheTargets("remote_cache.targets", c.Targets)
+	if err != nil {
+		return err
+	}
+	metaTargets, err := validateCacheTargets("remote_cache.metadata_targets", c.MetadataTargets)
+	if err != nil {
+		return err
+	}
+	if targets == 0 && c.MaxAge != 0 {
+		return fmt.Errorf("remote_cache.max_age is set without remote_cache.targets")
+	}
+	if metaTargets == 0 && c.MetadataMaxAge != 0 {
+		return fmt.Errorf("remote_cache.metadata_max_age is set without remote_cache.metadata_targets")
+	}
+	if targets == 0 && metaTargets == 0 {
 		return nil
 	}
 	if c.MaxBytes <= 0 {
 		return fmt.Errorf("remote_cache.max_bytes must be positive when targets are configured")
 	}
-	if c.MaxAge <= time.Second {
+	if targets > 0 && c.MaxAge <= time.Second {
 		return fmt.Errorf("remote_cache.max_age is required and must be greater than 1s when targets are configured")
 	}
+	if metaTargets > 0 && c.MetadataMaxAge <= time.Second {
+		return fmt.Errorf("remote_cache.metadata_max_age is required and must be greater than 1s when metadata targets are configured")
+	}
 	return nil
+}
+
+func validateCacheTargets(field string, targets []string) (int, error) {
+	count := 0
+	for i, raw := range targets {
+		target := strings.TrimSpace(raw)
+		if target == "" {
+			continue
+		}
+		count++
+		if !strings.HasPrefix(target, "/") {
+			return 0, fmt.Errorf("%s[%d] %q is not absolute", field, i, raw)
+		}
+		for _, seg := range strings.Split(target, "/") {
+			if seg == ".." {
+				return 0, fmt.Errorf("%s[%d] %q must not contain ..", field, i, raw)
+			}
+		}
+		if strings.ContainsAny(target, "*?[") {
+			if _, err := path.Match(target, ""); err != nil {
+				return 0, fmt.Errorf("%s[%d] %q is not a valid pattern: %w", field, i, raw, err)
+			}
+		}
+	}
+	return count, nil
 }
 
 type Daemon struct {
@@ -393,6 +420,8 @@ func assign(cfg *Config, table, key, raw string) error {
 		switch key {
 		case "targets":
 			return list(&cfg.RemoteCache.Targets)
+		case "metadata_targets":
+			return list(&cfg.RemoteCache.MetadataTargets)
 		case "max_bytes":
 			v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 			if err != nil {
@@ -416,6 +445,20 @@ func assign(cfg *Config, table, key, raw string) error {
 				return fmt.Errorf("remote_cache.max_age must be a finite duration greater than 1s: %q", s)
 			}
 			cfg.RemoteCache.MaxAge = d
+			return nil
+		case "metadata_max_age":
+			s, err := parseString(raw)
+			if err != nil {
+				return err
+			}
+			d, err := time.ParseDuration(s)
+			if err != nil {
+				return fmt.Errorf("remote_cache.metadata_max_age: %w", err)
+			}
+			if d <= time.Second {
+				return fmt.Errorf("remote_cache.metadata_max_age must be a finite duration greater than 1s: %q", s)
+			}
+			cfg.RemoteCache.MetadataMaxAge = d
 			return nil
 		}
 	case "remote_write_batch":
